@@ -1,0 +1,6 @@
+{
+  "name": "مكتب النائب علا الناشي — إدارة الاستعلامات والواتساب",
+  "description": "لوحة تحكم إدارية ونظام استعلامات ذكي عبر واتساب لمكتب النائب علا الناشي في الناصرية مع ربط مباشر بقاعدة بيانات Supabase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
