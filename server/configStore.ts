@@ -3,13 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AppConfig,
+  ExtraSheetConfig,
+  GoogleSheetsConfig,
   MpPresenceStatus,
   PersistedServerState,
-  SupabaseMappingConfig,
   TrainingDirective,
 } from './types.ts';
 
 const DEFAULT_DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DEFAULT_GOOGLE_SHEET_URL =
+  'https://docs.google.com/spreadsheets/d/1deoTjgvDflnJBh4B4EGuHN2h_1UiD1VEhssiSS7pDfM/edit?usp=drivesdk';
 
 export function getDataDir(): string {
   const configured = process.env.DATA_DIR?.trim();
@@ -32,7 +35,9 @@ export function createDefaultConfig(): AppConfig {
   const now = new Date().toISOString();
   return {
     botEnabled: true,
-    manualPauseMinutes: 5,
+    liveTestMode: true,
+    voiceRepliesEnabled: true,
+    manualPauseSeconds: 30,
     officeInfo: {
       officeName: 'مكتب النائب علا الناشي',
       address: 'الناصرية — حي الشموخ، مقابل مجمع تينا السكني',
@@ -42,13 +47,13 @@ export function createDefaultConfig(): AppConfig {
         'الست النائب علا الناشي غير متواجدة في المكتب حالياً، والمكتب مفتوح لاستقبال معاملات واستفسارات المواطنين خلال أوقات الدوام الرسمي.',
     },
     customInstructions:
-      'استقبل المراجعين بترحيب عراقي لائق ومحترم، ووضّح موقع المكتب وأوقات الدوام الرسمي عند السؤال. إذا سأل المراجع عن معاملته، اعتمد فقط على البيانات المسجلة في سجل المعاملات بدون أي توقعات غير مؤكدة.',
+      'استقبل المراجعين بترحيب عراقي لائق ومحترم، ووضّح موقع المكتب وأوقات الدوام الرسمي عند السؤال. عند وجود طلبات للمراجع، التزم بعرض العدد الإجمالي والحقول المسموحة فقط دون ذكر أي تفاصيل إدارية داخلية أو أسماء معرفين أو ملاحظات.',
     directives: [
       {
         id: 'dir-presence-default',
         title: 'تواجد الست النائب علا الناشي',
         content:
-          'إذا سأل المواطن عن إمكانية مقابلة الست النائب اليوم، اعتمد بدقة على حالة التواجد المحددة في الإعدادات ولا تعطِ موعداً شخصياً مؤكداً بدون توجيه من الإدارة.',
+          'إذا سأل المواطن عن إمكانية مقابلة الست النائب اليوم، اعتمد بدقة على حالة التواجد المحددة في الإعدادات (غير متواجدة حالياً ما لم يتم تحديثها) ولا تعطِ موعداً شخصياً مؤكداً بدون توجيه من الإدارة.',
         enabled: true,
         updatedAt: now,
       },
@@ -61,19 +66,55 @@ export function createDefaultConfig(): AppConfig {
         updatedAt: now,
       },
     ],
-    supabaseMapping: {
-      tableName: 'transactions',
-      nameColumn: 'full_name',
-      phoneColumn: 'phone',
-      ministryColumn: 'ministry',
-      statusColumn: 'status',
-      receiptColumn: 'received_status',
+    googleSheets: {
+      spreadsheetUrl: DEFAULT_GOOGLE_SHEET_URL,
+      transactionsSheet: 'قسم_الإدارة_والمعاملات',
+      interviewsSheet: 'قسم_مقابلات_النائب',
+      inquiriesSheet: 'قسم_الاستعلامات_والمراجعين',
+      organizationSheet: 'قسم_التنظيم_والجماهير',
+      extraSheets: [],
     },
     updatedAt: now,
   };
 }
 
 let cachedState: PersistedServerState | null = null;
+
+function sanitizeExtraSheets(raw: unknown): ExtraSheetConfig[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is ExtraSheetConfig =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as ExtraSheetConfig).id === 'string' &&
+        typeof (item as ExtraSheetConfig).sheetName === 'string'
+    )
+    .slice(0, 15)
+    .map((item) => ({
+      id: item.id.slice(0, 64),
+      sheetName: item.sheetName.trim().slice(0, 120),
+      sectionLabel: (item.sectionLabel || item.sheetName).trim().slice(0, 120),
+      enabled: Boolean(item.enabled),
+      nameColumn: (item.nameColumn || 'الاسم الكامل').trim().slice(0, 100),
+      citizenIdColumn: (item.citizenIdColumn || 'الرقم التعريفي للمواطن').trim().slice(0, 100),
+      phoneColumn: (item.phoneColumn || 'رقم الهاتف').trim().slice(0, 100),
+      displayColumns: Array.isArray(item.displayColumns)
+        ? item.displayColumns
+            .filter(
+              (c) =>
+                Boolean(c) &&
+                typeof c.header === 'string' &&
+                c.header.trim().length > 0
+            )
+            .slice(0, 10)
+            .map((c) => ({
+              header: c.header.trim().slice(0, 100),
+              label: (c.label || c.header).trim().slice(0, 100),
+            }))
+        : [],
+    }));
+}
 
 function mergeWithDefaults(raw: Partial<PersistedServerState> | null): PersistedServerState {
   const defaults = createDefaultConfig();
@@ -86,15 +127,25 @@ function mergeWithDefaults(raw: Partial<PersistedServerState> | null): Persisted
       ? rawConfig.officeInfo.mpPresenceStatus
       : defaults.officeInfo.mpPresenceStatus;
 
+  const rawSheets = rawConfig?.googleSheets;
+
   const config: AppConfig = {
     botEnabled:
       typeof rawConfig?.botEnabled === 'boolean' ? rawConfig.botEnabled : defaults.botEnabled,
-    manualPauseMinutes:
-      typeof rawConfig?.manualPauseMinutes === 'number' &&
-      rawConfig.manualPauseMinutes >= 1 &&
-      rawConfig.manualPauseMinutes <= 60
-        ? Math.round(rawConfig.manualPauseMinutes)
-        : 5,
+    liveTestMode:
+      typeof rawConfig?.liveTestMode === 'boolean'
+        ? rawConfig.liveTestMode
+        : defaults.liveTestMode,
+    voiceRepliesEnabled:
+      typeof rawConfig?.voiceRepliesEnabled === 'boolean'
+        ? rawConfig.voiceRepliesEnabled
+        : defaults.voiceRepliesEnabled,
+    manualPauseSeconds:
+      typeof rawConfig?.manualPauseSeconds === 'number' &&
+      rawConfig.manualPauseSeconds >= 5 &&
+      rawConfig.manualPauseSeconds <= 3600
+        ? Math.round(rawConfig.manualPauseSeconds)
+        : 30,
     officeInfo: {
       officeName: rawConfig?.officeInfo?.officeName?.trim() || defaults.officeInfo.officeName,
       address: rawConfig?.officeInfo?.address?.trim() || defaults.officeInfo.address,
@@ -127,20 +178,18 @@ function mergeWithDefaults(raw: Partial<PersistedServerState> | null): Persisted
             updatedAt: typeof d.updatedAt === 'string' ? d.updatedAt : new Date().toISOString(),
           }))
       : defaults.directives,
-    supabaseMapping: {
-      tableName:
-        rawConfig?.supabaseMapping?.tableName?.trim() || defaults.supabaseMapping.tableName,
-      nameColumn:
-        rawConfig?.supabaseMapping?.nameColumn?.trim() || defaults.supabaseMapping.nameColumn,
-      phoneColumn:
-        rawConfig?.supabaseMapping?.phoneColumn?.trim() || defaults.supabaseMapping.phoneColumn,
-      ministryColumn:
-        rawConfig?.supabaseMapping?.ministryColumn?.trim() ||
-        defaults.supabaseMapping.ministryColumn,
-      statusColumn:
-        rawConfig?.supabaseMapping?.statusColumn?.trim() || defaults.supabaseMapping.statusColumn,
-      receiptColumn:
-        rawConfig?.supabaseMapping?.receiptColumn?.trim() || defaults.supabaseMapping.receiptColumn,
+    googleSheets: {
+      spreadsheetUrl:
+        rawSheets?.spreadsheetUrl?.trim() || defaults.googleSheets.spreadsheetUrl,
+      transactionsSheet:
+        rawSheets?.transactionsSheet?.trim() || defaults.googleSheets.transactionsSheet,
+      interviewsSheet:
+        rawSheets?.interviewsSheet?.trim() || defaults.googleSheets.interviewsSheet,
+      inquiriesSheet:
+        rawSheets?.inquiriesSheet?.trim() || defaults.googleSheets.inquiriesSheet,
+      organizationSheet:
+        rawSheets?.organizationSheet?.trim() || defaults.googleSheets.organizationSheet,
+      extraSheets: sanitizeExtraSheets(rawSheets?.extraSheets),
     },
     updatedAt: typeof rawConfig?.updatedAt === 'string' ? rawConfig.updatedAt : defaults.updatedAt,
   };
@@ -190,30 +239,39 @@ export function getConfig(): AppConfig {
   return structuredClone(loadServerState().config);
 }
 
-const VALID_IDENTIFIER_REGEX = /^[\p{L}\p{N}_]{1,64}$/u;
+const VALID_SHEET_ID_REGEX = /^[a-zA-Z0-9_-]{15,80}$/;
 
-export function isValidSqlIdentifier(value: string): boolean {
-  return VALID_IDENTIFIER_REGEX.test(value.trim());
-}
+export function validateGoogleSheetsConfig(cfg: GoogleSheetsConfig): string | null {
+  const url = cfg.spreadsheetUrl?.trim() ?? '';
+  if (!url) {
+    return 'يرجى إدخال رابط ملف Google Sheets.';
+  }
 
-export function validateSupabaseMapping(mapping: SupabaseMappingConfig): string | null {
-  const fields: Array<{ key: keyof SupabaseMappingConfig; label: string }> = [
-    { key: 'tableName', label: 'اسم الجدول' },
-    { key: 'nameColumn', label: 'عمود الاسم' },
-    { key: 'phoneColumn', label: 'عمود الهاتف' },
-    { key: 'ministryColumn', label: 'عمود الجهة / الوزارة' },
-    { key: 'statusColumn', label: 'عمود حالة المعاملة' },
-    { key: 'receiptColumn', label: 'عمود الاستلام' },
-  ];
-
-  for (const field of fields) {
-    const val = mapping[field.key]?.trim() ?? '';
-    if (!val) {
-      return `يرجى إدخال ${field.label}.`;
+  let validUrl = VALID_SHEET_ID_REGEX.test(url);
+  if (!validUrl) {
+    try {
+      const parsed = new URL(url);
+      validUrl =
+        parsed.protocol === 'https:' &&
+        parsed.hostname === 'docs.google.com' &&
+        /^\/spreadsheets\/d\/[a-zA-Z0-9_-]{15,80}(?:\/|$)/.test(parsed.pathname);
+    } catch {
+      validUrl = false;
     }
-    if (!isValidSqlIdentifier(val)) {
-      return `قيمة "${field.label}" يجب أن تحتوي على أحرف وأرقام والشرطة السفلية (_) فقط بدون مسافات أو رموز خاصة.`;
-    }
+  }
+
+  if (!validUrl) {
+    return 'الرابط يجب أن يكون رابط ملف Google Sheets صحيح من docs.google.com.';
+  }
+
+  if (!cfg.transactionsSheet?.trim()) {
+    return 'يرجى إدخال اسم ورقة الإدارة والمعاملات.';
+  }
+  if (!cfg.interviewsSheet?.trim()) {
+    return 'يرجى إدخال اسم ورقة مقابلات النائب.';
+  }
+  if (!cfg.inquiriesSheet?.trim()) {
+    return 'يرجى إدخال اسم ورقة الاستعلامات والمراجعين.';
   }
 
   return null;
@@ -228,9 +286,10 @@ export function updateConfig(patch: Partial<AppConfig>): AppConfig {
       ...state.config.officeInfo,
       ...(patch.officeInfo ?? {}),
     },
-    supabaseMapping: {
-      ...state.config.supabaseMapping,
-      ...(patch.supabaseMapping ?? {}),
+    googleSheets: {
+      ...state.config.googleSheets,
+      ...(patch.googleSheets ?? {}),
+      extraSheets: patch.googleSheets?.extraSheets ?? state.config.googleSheets.extraSheets,
     },
     directives: patch.directives ?? state.config.directives,
     updatedAt: new Date().toISOString(),
@@ -400,7 +459,7 @@ interface PendingResetChallenge {
 }
 
 let pendingReset: PendingResetChallenge | null = null;
-const RESET_CODE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const RESET_CODE_TTL_MS = 15 * 60 * 1000;
 const MAX_RESET_VERIFY_ATTEMPTS = 5;
 
 export function createPasswordResetChallenge(requestedEmail: string): {
@@ -421,7 +480,7 @@ export function createPasswordResetChallenge(requestedEmail: string): {
   if (!linkedEmail) {
     return {
       ok: false,
-      error: 'لم يتم ربط بريد Gmail للاسترداد بعد.',
+      error: 'لم يتم ربط بريد إلكتروني للاسترداد بعد. يرجى ربط بريدك من قسم الأمان.',
     };
   }
 
@@ -435,7 +494,7 @@ export function createPasswordResetChallenge(requestedEmail: string): {
   if (!crypto.timingSafeEqual(a, b)) {
     return {
       ok: false,
-      error: 'البريد الإلكتروني المدخل لا يطابق بريد Gmail المرتبط بلوحة التحكم.',
+      error: 'البريد الإلكتروني المدخل لا يطابق البريد المرتبط بلوحة التحكم.',
     };
   }
 
@@ -500,7 +559,6 @@ export function verifyResetCodeAndUpdatePassword(
     return { ok: false, error: 'رمز التحقق غير صحيح.' };
   }
 
-  // Consume single-use challenge and save the new scrypt password hash
   pendingReset = null;
   const state = loadServerState();
   const salt = crypto.randomBytes(16).toString('hex');
@@ -598,7 +656,6 @@ export function verifyAdminToken(token: string | undefined): boolean {
   }
 }
 
-// Simple in-memory login rate limiter (10 attempts / 15 min per IP)
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
 export function checkLoginRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
@@ -622,7 +679,6 @@ export function resetLoginRateLimit(ip: string): void {
   loginAttempts.delete(ip);
 }
 
-// Separate stricter rate limiter for password reset email requests (5 attempts / 15 min per IP)
 const resetAttempts = new Map<string, { count: number; resetAt: number }>();
 
 export function checkResetRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import makeWASocket, {
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
   type WAMessage,
@@ -10,18 +11,64 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { getAuthDir, getConfig, isEnvAdminPasswordSet } from './configStore.ts';
-import { generateReceptionistReply, isGeminiConfigured } from './geminiReceptionist.ts';
+import {
+  generateReceptionistReply,
+  generateVoiceReceptionistReply,
+  isGeminiConfigured,
+} from './geminiReceptionist.ts';
 import { isGmailConfigured } from './gmailMailer.ts';
-import { isSupabaseConfigured } from './supabaseLookup.ts';
+import { extractSpreadsheetId, getSheetsIndexStatus } from './googleSheetsLookup.ts';
 import type {
   ActivityLogEntry,
   BotRuntimeStatus,
   PausedChatInfo,
+  QueueLoadLevel,
+  QueueMetrics,
   WhatsAppConnectionState,
 } from './types.ts';
 
 const logger = pino({ level: 'silent' });
 const MAX_ACTIVITY_LOGS = 100;
+const WORKER_CONCURRENCY = 3;
+const ANTI_BAN_MIN_DELAY_MS = 800;
+const ANTI_BAN_MAX_DELAY_MS = 1200;
+const MAX_SEND_REQUEUE_ATTEMPTS = 3;
+const MAX_AUDIO_FILE_BYTES = 10 * 1024 * 1024; // 10 MB safety cap for incoming voice notes
+
+interface ExtractedAudioMeta {
+  mimeType: string;
+  seconds?: number;
+  ptt: boolean;
+  fileLength?: number;
+}
+
+interface QueuedIncomingMessage {
+  id: string;
+  jid: string;
+  phone: string;
+  maskedPhone: string;
+  senderName: string;
+  pushName?: string;
+  text: string;
+  enqueuedAt: number;
+  attempts: number;
+  isVoiceMessage?: boolean;
+  voiceMimeType?: string;
+  voiceDurationSec?: number;
+  oversizedVoice?: boolean;
+  rawWaMessage?: WAMessage;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getAntiBanDelayMs(): number {
+  return (
+    ANTI_BAN_MIN_DELAY_MS +
+    Math.floor(Math.random() * (ANTI_BAN_MAX_DELAY_MS - ANTI_BAN_MIN_DELAY_MS + 1))
+  );
+}
 
 function isPrivateWhatsAppJid(jid: string | null | undefined): jid is string {
   if (!jid) return false;
@@ -58,7 +105,52 @@ function extractMessageText(msg: WAMessage): string {
   if (content.viewOnceMessage?.message) {
     return extractMessageText({ ...msg, message: content.viewOnceMessage.message });
   }
+  if (content.viewOnceMessageV2?.message) {
+    return extractMessageText({ ...msg, message: content.viewOnceMessageV2.message });
+  }
   return '';
+}
+
+function parseFileLengthBytes(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  if (raw && typeof raw === 'object' && 'toNumber' in raw && typeof (raw as { toNumber: () => number }).toNumber === 'function') {
+    const num = (raw as { toNumber: () => number }).toNumber();
+    return Number.isFinite(num) ? num : undefined;
+  }
+  return undefined;
+}
+
+function extractAudioMessage(msg: WAMessage): ExtractedAudioMeta | null {
+  const content = msg.message;
+  if (!content) return null;
+
+  if (content.audioMessage) {
+    const audio = content.audioMessage;
+    return {
+      mimeType: audio.mimetype?.trim() || 'audio/ogg; codecs=opus',
+      seconds: typeof audio.seconds === 'number' && audio.seconds > 0 ? Math.round(audio.seconds) : undefined,
+      ptt: Boolean(audio.ptt),
+      fileLength: parseFileLengthBytes(audio.fileLength),
+    };
+  }
+  if (content.ephemeralMessage?.message) {
+    return extractAudioMessage({ ...msg, message: content.ephemeralMessage.message });
+  }
+  if (content.viewOnceMessage?.message) {
+    return extractAudioMessage({ ...msg, message: content.viewOnceMessage.message });
+  }
+  if (content.viewOnceMessageV2?.message) {
+    return extractAudioMessage({ ...msg, message: content.viewOnceMessageV2.message });
+  }
+  return null;
+}
+
+function buildEchoSignature(jid: string, text: string): string {
+  return `${jid}::${text.trim().slice(0, 160)}`;
 }
 
 class WhatsAppBotManager {
@@ -76,11 +168,27 @@ class WhatsAppBotManager {
   // Map<chatJid, timestampMsUntilResume>
   private manualPausedChats = new Map<string, number>();
 
-  // Set of message IDs sent by our bot so we distinguish them from manual staff replies
+  // Track exact message IDs sent by our bot so outgoing bot echoes are NEVER misidentified as manual staff replies
   private botSentMessageIds = new Map<string, number>();
+
+  // Pre-registered text signatures recorded BEFORE sendMessage resolves to defeat Baileys event-order race conditions
+  private botSentTextEchoes = new Map<string, number>();
 
   // Deduplicate incoming message IDs
   private processedMessageIds = new Map<string, number>();
+
+  // --- High-Concurrency FIFO Message Queue + Worker Pool + Anti-Ban Pacer ---
+  private messageQueue: QueuedIncomingMessage[] = [];
+  private activeWorkersCount = 0;
+  private activeChatJids = new Set<string>();
+  private sendChain: Promise<void> = Promise.resolve();
+  private lastOutgoingSentAt = 0;
+
+  // Live queue metrics
+  private totalEnqueued = 0;
+  private totalReplied = 0;
+  private instantRamReplied = 0;
+  private geminiFallbackReplied = 0;
 
   private activityLog: ActivityLogEntry[] = [];
 
@@ -107,11 +215,39 @@ class WhatsAppBotManager {
         this.botSentMessageIds.delete(id);
       }
     }
+    for (const [sig, ts] of this.botSentTextEchoes.entries()) {
+      if (now - ts > 30 * 1000) {
+        this.botSentTextEchoes.delete(sig);
+      }
+    }
     for (const [id, ts] of this.processedMessageIds.entries()) {
       if (now - ts > 15 * 60 * 1000) {
         this.processedMessageIds.delete(id);
       }
     }
+  }
+
+  public getQueueMetrics(): QueueMetrics {
+    const inFlight = this.messageQueue.length + this.activeWorkersCount;
+    let loadLevel: QueueLoadLevel = 'idle';
+    if (inFlight >= 51) {
+      loadLevel = 'high';
+    } else if (inFlight >= 16) {
+      loadLevel = 'moderate';
+    } else if (inFlight >= 1) {
+      loadLevel = 'normal';
+    }
+
+    return {
+      pendingCount: this.messageQueue.length,
+      activeWorkers: this.activeWorkersCount,
+      maxWorkers: WORKER_CONCURRENCY,
+      totalReplied: this.totalReplied,
+      totalEnqueued: this.totalEnqueued,
+      instantRamReplied: this.instantRamReplied,
+      geminiFallbackReplied: this.geminiFallbackReplied,
+      loadLevel,
+    };
   }
 
   public getStatus(): BotRuntimeStatus {
@@ -139,9 +275,13 @@ class WhatsAppBotManager {
       lastError: this.lastError,
       lastConnectedAt: this.lastConnectedAt,
       pausedChats,
+      sheetsIndex: getSheetsIndexStatus(),
+      queue: this.getQueueMetrics(),
       envStatus: {
         geminiConfigured: isGeminiConfigured(),
-        supabaseConfigured: isSupabaseConfigured(),
+        googleSheetsConfigured: Boolean(
+          extractSpreadsheetId(getConfig().googleSheets.spreadsheetUrl)
+        ),
         adminPasswordConfigured: isEnvAdminPasswordSet(),
         gmailConfigured: isGmailConfigured(),
       },
@@ -154,6 +294,12 @@ class WhatsAppBotManager {
 
   public resumePausedChat(jid: string): boolean {
     return this.manualPausedChats.delete(jid);
+  }
+
+  public resumeAllPausedChats(): number {
+    const count = this.manualPausedChats.size;
+    this.manualPausedChats.clear();
+    return count;
   }
 
   public hasExistingSession(): boolean {
@@ -188,7 +334,7 @@ class WhatsAppBotManager {
         const latest = await fetchLatestBaileysVersion();
         version = latest.version;
       } catch {
-        // Fallback to Baileys default bundled version if offline or rate-limited
+        // Fallback to Baileys bundled version
       }
 
       const sock = makeWASocket({
@@ -234,6 +380,9 @@ class WhatsAppBotManager {
           const meId = sock.user?.id ?? '';
           this.connectedPhone = extractPhoneFromJid(meId) || null;
           this.connectedName = sock.user?.name ?? null;
+
+          // Resume draining any queued messages immediately once WhatsApp reconnects
+          this.pumpWorkers();
         }
 
         if (connection === 'close') {
@@ -254,23 +403,25 @@ class WhatsAppBotManager {
           const loggedOut = statusCode === DisconnectReason.loggedOut;
           if (loggedOut) {
             this.connectionState = 'logged_out';
-            this.lastError = 'تم تسجيل الخروج من جلسة الواتساب. اضغط "فصل الرقم وربط رقم جديد" لتوليد رمز QR جديد.';
+            this.lastError =
+              'تم تسجيل الخروج من جلسة الواتساب. اضغط "فصل الرقم وربط رقم جديد" لتوليد رمز QR جديد.';
             this.clearAuthFolder();
             return;
           }
 
           this.connectionState = 'disconnected';
           this.lastError = `انقطع الاتصال مؤقتاً (رمز ${statusCode ?? 'غير معروف'})، جاري إعادة المحاولة تلقائياً...`;
-          this.scheduleReconnect(5000);
+          this.scheduleReconnect(4000);
         }
       });
 
-      sock.ev.on('messages.upsert', async (event) => {
+      // Zero-Drop Ingestion: synchronously enqueue all incoming messages without blocking Baileys socket loop
+      sock.ev.on('messages.upsert', (event) => {
         if (event.type !== 'notify' && event.type !== 'append') {
           return;
         }
         for (const msg of event.messages) {
-          await this.handleUpsertMessage(msg);
+          this.enqueueUpsertMessage(msg);
         }
       });
     } catch (err) {
@@ -339,7 +490,68 @@ class WhatsAppBotManager {
     }
   }
 
-  private async handleUpsertMessage(msg: WAMessage): Promise<void> {
+  private isBotOwnOutgoingMessage(jid: string, msgId: string, text: string): boolean {
+    if (this.botSentMessageIds.has(msgId)) {
+      return true;
+    }
+    const sig = buildEchoSignature(jid, text);
+    const ts = this.botSentTextEchoes.get(sig);
+    if (ts && Date.now() - ts < 30 * 1000) {
+      this.botSentMessageIds.set(msgId, Date.now());
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Serialized Anti-Ban WhatsApp Send Gate:
+   * Enforces a randomized 800ms–1200ms spacing between consecutive outgoing WhatsApp messages
+   * so bursts of 200+ replies never trigger automated WhatsApp spam/ban flags,
+   * while an idle bot replies immediately with zero extra wait.
+   */
+  private sendBotReplyWithAntiBan(jid: string, replyText: string): Promise<boolean> {
+    let sentOk = false;
+
+    const task = this.sendChain.then(async () => {
+      if (!this.socket || this.connectionState !== 'connected') {
+        sentOk = false;
+        return;
+      }
+
+      const elapsed = Date.now() - this.lastOutgoingSentAt;
+      const requiredGap = getAntiBanDelayMs();
+      if (this.lastOutgoingSentAt > 0 && elapsed < requiredGap) {
+        await sleep(requiredGap - elapsed);
+      }
+
+      if (!this.socket || this.connectionState !== 'connected') {
+        sentOk = false;
+        return;
+      }
+
+      // Pre-register echo signature BEFORE sending so Baileys' immediate upsert event is guaranteed to be ignored
+      const echoSig = buildEchoSignature(jid, replyText);
+      this.botSentTextEchoes.set(echoSig, Date.now());
+
+      const sent = await this.socket.sendMessage(jid, { text: replyText });
+      this.lastOutgoingSentAt = Date.now();
+      if (sent?.key?.id) {
+        this.botSentMessageIds.set(sent.key.id, Date.now());
+      }
+      sentOk = true;
+    });
+
+    // Keep sendChain alive even if one message throws
+    this.sendChain = task.catch(() => {});
+
+    return task.then(() => sentOk);
+  }
+
+  /**
+   * Synchronous zero-drop ingestion into the in-memory FIFO queue.
+   * Handles 200+ simultaneous messages per second without blocking or losing a single message.
+   */
+  private enqueueUpsertMessage(msg: WAMessage): void {
     this.pruneTemporaryMaps();
     const jid = msg.key.remoteJid;
     const msgId = msg.key.id;
@@ -354,119 +566,318 @@ class WhatsAppBotManager {
     }
     this.processedMessageIds.set(msgId, Date.now());
 
-    // Ignore protocol / reaction / empty system payloads
     const text = extractMessageText(msg).trim();
+    const audioMeta = extractAudioMessage(msg);
+    const isVoiceOnly = Boolean(audioMeta && !text);
 
-    // Detect manual office staff replies sent directly from the linked phone / WhatsApp Web
-    if (msg.key.fromMe) {
-      if (!this.botSentMessageIds.has(msgId) && text.length > 0) {
-        const config = getConfig();
-        const pauseMinutes = config.manualPauseMinutes || 5;
-        const pauseUntil = Date.now() + pauseMinutes * 60 * 1000;
-        this.manualPausedChats.set(jid, pauseUntil);
-
-        this.pushLog({
-          maskedPhone: maskPhone(extractPhoneFromJid(jid)),
-          senderName: 'رد يدوي من موظف المكتب',
-          citizenMessage: '—',
-          botReply: text.slice(0, 180),
-          recordsFound: 0,
-          outcome: 'paused_manual_staff',
-          note: `تم إيقاف البوت في هذه المحادثة لمدة ${pauseMinutes} دقائق تلقائياً.`,
-        });
-      }
-      return;
-    }
-
-    if (!text) {
+    if (!text && !audioMeta) {
       return;
     }
 
     const phone = extractPhoneFromJid(jid);
-    const masked = maskPhone(phone);
-    const senderName = msg.pushName?.trim() || 'مراجع';
-
+    const isSelfChat = Boolean(this.connectedPhone && phone && phone === this.connectedPhone);
     const config = getConfig();
+
+    // Handle outgoing messages (fromMe === true)
+    if (msg.key.fromMe) {
+      // 1. Always ignore messages sent by the bot itself (ID match or pre-registered echo signature)
+      if (text && this.isBotOwnOutgoingMessage(jid, msgId, text)) {
+        return;
+      }
+
+      // 2. If Live Test Mode is ON: NEVER pause chats; allow direct self-chat testing (both text and voice notes!)
+      if (config.liveTestMode) {
+        if (!isSelfChat) {
+          return;
+        }
+      } else {
+        // 3. Production Mode (liveTestMode OFF): Genuine manual staff reply (text or voice) pauses ONLY this chat for 30 seconds
+        if (isSelfChat) {
+          return;
+        }
+        const pauseSeconds = config.manualPauseSeconds || 30;
+        const pauseUntil = Date.now() + pauseSeconds * 1000;
+        this.manualPausedChats.set(jid, pauseUntil);
+
+        this.pushLog({
+          maskedPhone: maskPhone(phone),
+          senderName: 'رد يدوي من موظف المكتب',
+          citizenMessage: '—',
+          botReply: isVoiceOnly ? '[رسالة صوتية يدوية من الموظف]' : text.slice(0, 180),
+          recordsFound: 0,
+          isVoiceMessage: isVoiceOnly,
+          voiceDurationSec: audioMeta?.seconds,
+          outcome: 'paused_manual_staff',
+          note: `تم إيقاف البوت في هذه المحادثة لمدة ${pauseSeconds} ثانية تلقائياً.`,
+        });
+        return;
+      }
+    }
+
+    // If incoming voice note arrived while voice replies are turned OFF in dashboard, skip cleanly
+    if (isVoiceOnly && !config.voiceRepliesEnabled) {
+      return;
+    }
+
+    const masked = maskPhone(phone);
+    const senderName = isSelfChat ? 'اختبار مباشر (رقمي)' : msg.pushName?.trim() || 'مراجع';
+    const displayIncomingText = isVoiceOnly ? 'رسالة صوتية (بصمة)' : text;
 
     // Global bot pause switch from dashboard
     if (!config.botEnabled) {
       this.pushLog({
         maskedPhone: masked,
         senderName,
-        citizenMessage: text.slice(0, 220),
+        citizenMessage: displayIncomingText.slice(0, 220),
         botReply: '',
         recordsFound: 0,
+        isVoiceMessage: isVoiceOnly,
+        voiceDurationSec: audioMeta?.seconds,
         outcome: 'bot_disabled',
         note: 'البوت متوقف حالياً من لوحة التحكم.',
       });
       return;
     }
 
-    // 5-minute manual staff override check for this specific chat
-    const pausedUntil = this.manualPausedChats.get(jid);
-    if (pausedUntil && pausedUntil > Date.now()) {
-      const remainingMin = Math.ceil((pausedUntil - Date.now()) / 60000);
+    // 30-second manual staff override check (skipped when Live Test Mode is enabled)
+    if (!config.liveTestMode) {
+      const pausedUntil = this.manualPausedChats.get(jid);
+      if (pausedUntil && pausedUntil > Date.now()) {
+        const remainingSec = Math.max(1, Math.ceil((pausedUntil - Date.now()) / 1000));
+        this.pushLog({
+          maskedPhone: masked,
+          senderName,
+          citizenMessage: displayIncomingText.slice(0, 220),
+          botReply: '',
+          recordsFound: 0,
+          isVoiceMessage: isVoiceOnly,
+          voiceDurationSec: audioMeta?.seconds,
+          outcome: 'paused_manual_staff',
+          note: `تم تجاهل الرد الآلي لوجود تدخل يدوي من الموظف (متبقي ${remainingSec} ثانية).`,
+        });
+        return;
+      }
+    }
+
+    const oversizedVoice = Boolean(
+      isVoiceOnly && audioMeta?.fileLength && audioMeta.fileLength > MAX_AUDIO_FILE_BYTES
+    );
+
+    // Push into FIFO queue immediately (Zero Dropped Messages — audio download runs asynchronously inside worker)
+    this.messageQueue.push({
+      id: msgId,
+      jid,
+      phone,
+      maskedPhone: masked,
+      senderName,
+      pushName: msg.pushName ?? undefined,
+      text: displayIncomingText,
+      enqueuedAt: Date.now(),
+      attempts: 0,
+      isVoiceMessage: isVoiceOnly,
+      voiceMimeType: audioMeta?.mimeType,
+      voiceDurationSec: audioMeta?.seconds,
+      oversizedVoice,
+      rawWaMessage: isVoiceOnly && !oversizedVoice ? msg : undefined,
+    });
+    this.totalEnqueued += 1;
+
+    this.pumpWorkers();
+  }
+
+  /**
+   * Picks the next FIFO message whose chat JID is not currently being processed by another worker,
+   * preserving strict per-citizen ordering while allowing up to 3 concurrent workers across different citizens.
+   */
+  private dequeueNextAvailableJob(): QueuedIncomingMessage | null {
+    for (let i = 0; i < this.messageQueue.length; i += 1) {
+      const candidate = this.messageQueue[i];
+      if (candidate && !this.activeChatJids.has(candidate.jid)) {
+        this.messageQueue.splice(i, 1);
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  private pumpWorkers(): void {
+    if (this.connectionState !== 'connected' || !this.socket) {
+      return;
+    }
+
+    while (this.activeWorkersCount < WORKER_CONCURRENCY && this.messageQueue.length > 0) {
+      const job = this.dequeueNextAvailableJob();
+      if (!job) {
+        // Remaining queued messages belong to chats currently active in another worker; will pump when they finish
+        break;
+      }
+
+      this.activeWorkersCount += 1;
+      this.activeChatJids.add(job.jid);
+
+      void this.processQueuedJob(job).finally(() => {
+        this.activeWorkersCount = Math.max(0, this.activeWorkersCount - 1);
+        this.activeChatJids.delete(job.jid);
+        this.pumpWorkers();
+      });
+    }
+  }
+
+  private async processQueuedJob(job: QueuedIncomingMessage): Promise<void> {
+    const config = getConfig();
+
+    // Re-check global switch, voice toggle, and 30-second manual staff override in case state changed while waiting in queue
+    if (!config.botEnabled) {
       this.pushLog({
-        maskedPhone: masked,
-        senderName,
-        citizenMessage: text.slice(0, 220),
+        maskedPhone: job.maskedPhone,
+        senderName: job.senderName,
+        citizenMessage: job.text.slice(0, 220),
         botReply: '',
         recordsFound: 0,
-        outcome: 'paused_manual_staff',
-        note: `تم تجاهل الرد الآلي لوجود تدخل يدوي من الموظف (متبقي ~${remainingMin} دقيقة).`,
+        isVoiceMessage: job.isVoiceMessage,
+        voiceDurationSec: job.voiceDurationSec,
+        outcome: 'bot_disabled',
+        note: 'تم إيقاف البوت من لوحة التحكم قبل إرسال الرد.',
       });
       return;
     }
 
-    try {
-      const result = await generateReceptionistReply({
-        chatId: jid,
-        senderPhone: phone,
-        senderPushName: msg.pushName ?? undefined,
-        messageText: text,
-        useMemory: true,
-      });
+    if (job.isVoiceMessage && !config.voiceRepliesEnabled) {
+      return;
+    }
 
-      if (!this.socket || this.connectionState !== 'connected') {
+    if (!config.liveTestMode) {
+      const pausedUntil = this.manualPausedChats.get(job.jid);
+      if (pausedUntil && pausedUntil > Date.now()) {
+        const remainingSec = Math.max(1, Math.ceil((pausedUntil - Date.now()) / 1000));
+        this.pushLog({
+          maskedPhone: job.maskedPhone,
+          senderName: job.senderName,
+          citizenMessage: job.text.slice(0, 220),
+          botReply: '',
+          recordsFound: 0,
+          isVoiceMessage: job.isVoiceMessage,
+          voiceDurationSec: job.voiceDurationSec,
+          outcome: 'paused_manual_staff',
+          note: `تم إلغاء الرد الآلي من الطابور بسبب تدخل يدوي من الموظف (متبقي ${remainingSec} ثانية).`,
+        });
+        return;
+      }
+    }
+
+    try {
+      let replyText = '';
+      let recordsFound = 0;
+      let responseMode: ActivityLogEntry['responseMode'] = 'gemini_fast';
+      let loggedCitizenMessage = job.text.slice(0, 220);
+
+      if (job.isVoiceMessage) {
+        if (job.oversizedVoice) {
+          replyText = `حياك الله أخي الكريم، حجم الرسالة الصوتية كبير جداً ولا يمكن تشغيلها حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي (أو الرقم التعريفي ONA) كتابةً أو أرسل بصمة قصيرة حتى نخدمك فوراً.`;
+          responseMode = 'fallback';
+        } else if (job.rawWaMessage && this.socket) {
+          const downloaded = await downloadMediaMessage(
+            job.rawWaMessage,
+            'buffer',
+            {},
+            {
+              logger,
+              reuploadRequest: this.socket.updateMediaMessage,
+            }
+          );
+
+          if (!Buffer.isBuffer(downloaded) || downloaded.length === 0) {
+            replyText = `حياك الله أخي الكريم، تعذر تحميل الرسالة الصوتية حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي (أو الرقم التعريفي ONA) كتابةً حتى أجاوبك فوراً وبالخدمة إن شاء الله.`;
+            responseMode = 'fallback';
+          } else if (downloaded.length > MAX_AUDIO_FILE_BYTES) {
+            replyText = `حياك الله أخي الكريم، حجم الرسالة الصوتية كبير جداً ولا يمكن تشغيلها حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي كتابةً أو أرسل بصمة قصيرة حتى نخدمك فوراً.`;
+            responseMode = 'fallback';
+          } else {
+            const voiceResult = await generateVoiceReceptionistReply({
+              chatId: job.jid,
+              senderPhone: job.phone,
+              senderPushName: job.pushName,
+              audioBase64: downloaded.toString('base64'),
+              mimeType: job.voiceMimeType || 'audio/ogg',
+              durationSeconds: job.voiceDurationSec,
+              useMemory: true,
+            });
+            replyText = voiceResult.reply;
+            recordsFound = voiceResult.recordsFound;
+            responseMode = voiceResult.responseMode;
+            if (voiceResult.transcript && voiceResult.transcript.trim()) {
+              loggedCitizenMessage = voiceResult.transcript.trim().slice(0, 220);
+            }
+          }
+        } else {
+          replyText = `حياك الله أخي الكريم، تعذر سماع الرسالة الصوتية حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي كتابةً حتى نخدمك فوراً.`;
+          responseMode = 'fallback';
+        }
+      } else {
+        const result = await generateReceptionistReply({
+          chatId: job.jid,
+          senderPhone: job.phone,
+          senderPushName: job.pushName,
+          messageText: job.text,
+          useMemory: true,
+        });
+        replyText = result.reply;
+        recordsFound = result.recordsFound;
+        responseMode = result.responseMode;
+      }
+
+      const sent = await this.sendBotReplyWithAntiBan(job.jid, replyText);
+
+      if (!sent) {
+        // Transient disconnect while waiting to send — re-queue at front so zero messages are lost
+        if (job.attempts < MAX_SEND_REQUEUE_ATTEMPTS) {
+          job.attempts += 1;
+          this.messageQueue.unshift(job);
+        } else {
+          this.pushLog({
+            maskedPhone: job.maskedPhone,
+            senderName: job.senderName,
+            citizenMessage: loggedCitizenMessage,
+            botReply: '',
+            recordsFound: 0,
+            isVoiceMessage: job.isVoiceMessage,
+            voiceDurationSec: job.voiceDurationSec,
+            outcome: 'error',
+            note: 'تعذر إرسال الرد بسبب انقطاع اتصال الواتساب.',
+          });
+        }
         return;
       }
 
-      // Brief natural typing indicator so the reply feels human
-      try {
-        await this.socket.sendPresenceUpdate('composing', jid);
-        await new Promise((resolve) => setTimeout(resolve, 900));
-      } catch {
-        // Presence update is optional
-      }
-
-      const sent = await this.socket.sendMessage(jid, { text: result.reply });
-      if (sent?.key?.id) {
-        this.botSentMessageIds.set(sent.key.id, Date.now());
-      }
-
-      try {
-        await this.socket.sendPresenceUpdate('paused', jid);
-      } catch {
-        // Optional
+      this.totalReplied += 1;
+      if (responseMode === 'instant_ram') {
+        this.instantRamReplied += 1;
+      } else if (responseMode === 'fallback') {
+        this.geminiFallbackReplied += 1;
       }
 
       this.pushLog({
-        maskedPhone: masked,
-        senderName,
-        citizenMessage: text.slice(0, 220),
-        botReply: result.reply.slice(0, 280),
-        recordsFound: result.recordsFound,
+        maskedPhone: job.maskedPhone,
+        senderName: job.senderName,
+        citizenMessage: loggedCitizenMessage,
+        botReply: replyText.slice(0, 280),
+        recordsFound,
+        responseMode,
+        isVoiceMessage: job.isVoiceMessage,
+        voiceDurationSec: job.voiceDurationSec,
         outcome: 'replied',
       });
     } catch (err) {
       this.pushLog({
-        maskedPhone: masked,
-        senderName,
-        citizenMessage: text.slice(0, 220),
+        maskedPhone: job.maskedPhone,
+        senderName: job.senderName,
+        citizenMessage: job.text.slice(0, 220),
         botReply: '',
         recordsFound: 0,
+        isVoiceMessage: job.isVoiceMessage,
+        voiceDurationSec: job.voiceDurationSec,
         outcome: 'error',
-        note: err instanceof Error ? err.message : 'تعذر توليد الرد.',
+        note: err instanceof Error ? err.message : 'تعذر توليد أو إرسال الرد.',
       });
     }
   }

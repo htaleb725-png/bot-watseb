@@ -19,7 +19,7 @@ import {
   resetLoginRateLimit,
   updateConfig,
   updateRecoveryEmail,
-  validateSupabaseMapping,
+  validateGoogleSheetsConfig,
   verifyAdminPassword,
   verifyAdminToken,
   verifyResetCodeAndUpdatePassword,
@@ -31,8 +31,14 @@ import {
   sendGmailTestEmail,
   sendPasswordResetCodeEmail,
 } from './server/gmailMailer.ts';
-import { testSupabaseConnection } from './server/supabaseLookup.ts';
-import type { AppConfig, SupabaseMappingConfig } from './server/types.ts';
+import {
+  clearSheetsCache,
+  getSheetsIndexStatus,
+  startBackgroundSheetsSync,
+  syncSheetsIndexNow,
+  testGoogleSheetsLookup,
+} from './server/googleSheetsLookup.ts';
+import type { AppConfig, GoogleSheetsConfig } from './server/types.ts';
 import { whatsappBot } from './server/whatsappBot.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -318,6 +324,27 @@ async function startServer(): Promise<void> {
     res.json({ config: updated });
   });
 
+  app.post('/api/bot/live-test-mode', requireAdmin, (req: Request, res: Response) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'قيمة وضع الاختبار المباشر غير صالحة.' });
+      return;
+    }
+    const updated = updateConfig({ liveTestMode: req.body.enabled });
+    if (req.body.enabled) {
+      whatsappBot.resumeAllPausedChats();
+    }
+    res.json({ config: updated, status: whatsappBot.getStatus() });
+  });
+
+  app.post('/api/bot/voice-replies', requireAdmin, (req: Request, res: Response) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'قيمة تفعيل الرسائل الصوتية غير صالحة.' });
+      return;
+    }
+    const updated = updateConfig({ voiceRepliesEnabled: req.body.enabled });
+    res.json({ config: updated });
+  });
+
   app.post('/api/whatsapp/connect', requireAdmin, async (_req: Request, res: Response) => {
     await whatsappBot.connect();
     res.json({ status: whatsappBot.getStatus() });
@@ -339,6 +366,11 @@ async function startServer(): Promise<void> {
     res.json({ resumed, status: whatsappBot.getStatus() });
   });
 
+  app.post('/api/whatsapp/resume-all', requireAdmin, (_req: Request, res: Response) => {
+    const clearedCount = whatsappBot.resumeAllPausedChats();
+    res.json({ clearedCount, status: whatsappBot.getStatus() });
+  });
+
   app.put('/api/config', requireAdmin, (req: Request, res: Response) => {
     const body = req.body as Partial<AppConfig> | undefined;
     if (!body || typeof body !== 'object') {
@@ -346,40 +378,67 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    if (body.supabaseMapping) {
-      const validationError = validateSupabaseMapping(body.supabaseMapping);
+    if (body.googleSheets) {
+      const validationError = validateGoogleSheetsConfig(body.googleSheets);
       if (validationError) {
         res.status(400).json({ error: validationError });
         return;
       }
+      clearSheetsCache();
     }
 
     const updated = updateConfig({
       botEnabled: typeof body.botEnabled === 'boolean' ? body.botEnabled : undefined,
-      manualPauseMinutes:
-        typeof body.manualPauseMinutes === 'number' ? body.manualPauseMinutes : undefined,
+      liveTestMode: typeof body.liveTestMode === 'boolean' ? body.liveTestMode : undefined,
+      voiceRepliesEnabled:
+        typeof body.voiceRepliesEnabled === 'boolean' ? body.voiceRepliesEnabled : undefined,
+      manualPauseSeconds:
+        typeof body.manualPauseSeconds === 'number' ? body.manualPauseSeconds : undefined,
       officeInfo: body.officeInfo,
       customInstructions:
         typeof body.customInstructions === 'string' ? body.customInstructions : undefined,
       directives: Array.isArray(body.directives) ? body.directives : undefined,
-      supabaseMapping: body.supabaseMapping,
+      googleSheets: body.googleSheets,
     });
+
+    if (body.liveTestMode === true) {
+      whatsappBot.resumeAllPausedChats();
+    }
 
     res.json({ config: updated });
   });
 
-  app.post('/api/supabase/test', requireAdmin, async (req: Request, res: Response) => {
-    const mapping = (req.body?.mapping ?? getConfig().supabaseMapping) as SupabaseMappingConfig;
-    const testPhone = typeof req.body?.testPhone === 'string' ? req.body.testPhone : undefined;
-    const testName = typeof req.body?.testName === 'string' ? req.body.testName : undefined;
+  app.post('/api/sheets/test', requireAdmin, async (req: Request, res: Response) => {
+    const sheetsConfig = (req.body?.config ?? getConfig().googleSheets) as GoogleSheetsConfig;
+    const validationError = validateGoogleSheetsConfig(sheetsConfig);
+    if (validationError) {
+      res.status(400).json({ ok: false, message: validationError });
+      return;
+    }
 
-    const result = await testSupabaseConnection({
-      mapping,
-      testPhone,
-      testName,
+    const queryName = typeof req.body?.queryName === 'string' ? req.body.queryName : undefined;
+    const queryPhone = typeof req.body?.queryPhone === 'string' ? req.body.queryPhone : undefined;
+    const queryCitizenId =
+      typeof req.body?.queryCitizenId === 'string' ? req.body.queryCitizenId : undefined;
+
+    const result = await testGoogleSheetsLookup({
+      config: sheetsConfig,
+      queryName,
+      queryPhone,
+      queryCitizenId,
     });
 
     res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/sheets/refresh', requireAdmin, async (_req: Request, res: Response) => {
+    await syncSheetsIndexNow();
+    const sheetsIndex = getSheetsIndexStatus();
+    res.json({
+      ok: !sheetsIndex.lastSyncError || sheetsIndex.totalRowsIndexed > 0,
+      message: `تم تحديث الفهرس في الذاكرة بنجاح (${sheetsIndex.totalRowsIndexed} سجل جاهز للبحث الفوري).`,
+      sheetsIndex,
+    });
   });
 
   app.post('/api/bot/simulate', requireAdmin, async (req: Request, res: Response) => {
@@ -424,6 +483,9 @@ async function startServer(): Promise<void> {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Office server listening on http://0.0.0.0:${PORT}`);
+
+    // Preload and index all Google Sheets in RAM immediately and sync every 3 minutes
+    startBackgroundSheetsSync();
 
     // Auto-resume existing WhatsApp session on server boot for continuous Render/Koyeb hosting
     if (whatsappBot.hasExistingSession()) {

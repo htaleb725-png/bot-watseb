@@ -4,10 +4,11 @@ import type {
   AuthStateResponse,
   BotRuntimeStatus,
   DashboardPayload,
+  GoogleSheetsConfig,
   SecuritySettingsResponse,
+  SheetsIndexStatus,
+  SheetsTestResponse,
   SimulationResponse,
-  SupabaseMappingConfig,
-  SupabaseTestResponse,
 } from '../types';
 
 export class ApiError extends Error {
@@ -149,6 +150,28 @@ export function toggleBot(token: string, enabled: boolean): Promise<{ config: Ap
   });
 }
 
+export function toggleLiveTestMode(
+  token: string,
+  enabled: boolean
+): Promise<{ config: AppConfig; status: BotRuntimeStatus }> {
+  return apiRequest('/api/bot/live-test-mode', {
+    method: 'POST',
+    token,
+    body: { enabled },
+  });
+}
+
+export function toggleVoiceReplies(
+  token: string,
+  enabled: boolean
+): Promise<{ config: AppConfig }> {
+  return apiRequest('/api/bot/voice-replies', {
+    method: 'POST',
+    token,
+    body: { enabled },
+  });
+}
+
 export function connectWhatsApp(token: string): Promise<{ status: BotRuntimeStatus }> {
   return apiRequest('/api/whatsapp/connect', {
     method: 'POST',
@@ -178,6 +201,15 @@ export function resumePausedChat(
   });
 }
 
+export function resumeAllPausedChats(
+  token: string
+): Promise<{ clearedCount: number; status: BotRuntimeStatus }> {
+  return apiRequest('/api/whatsapp/resume-all', {
+    method: 'POST',
+    token,
+  });
+}
+
 export function saveConfig(
   token: string,
   patch: Partial<AppConfig>
@@ -189,18 +221,28 @@ export function saveConfig(
   });
 }
 
-export function testSupabase(
+export function testGoogleSheets(
   token: string,
   payload: {
-    mapping: SupabaseMappingConfig;
-    testPhone?: string;
-    testName?: string;
+    config: GoogleSheetsConfig;
+    queryName?: string;
+    queryPhone?: string;
+    queryCitizenId?: string;
   }
-): Promise<SupabaseTestResponse> {
-  return apiRequest('/api/supabase/test', {
+): Promise<SheetsTestResponse> {
+  return apiRequest('/api/sheets/test', {
     method: 'POST',
     token,
     body: payload,
+  });
+}
+
+export function refreshSheetsCache(
+  token: string
+): Promise<{ ok: boolean; message: string; sheetsIndex: SheetsIndexStatus }> {
+  return apiRequest('/api/sheets/refresh', {
+    method: 'POST',
+    token,
   });
 }
 

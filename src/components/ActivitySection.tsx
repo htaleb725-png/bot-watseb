@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CheckCircle2, Search, XCircle } from 'lucide-react';
+import { CheckCircle2, Mic, Search, XCircle } from 'lucide-react';
 import type { ActivityLogEntry, BotRuntimeStatus } from '../types';
 
 interface ActivitySectionProps {
@@ -17,7 +17,7 @@ function getOutcomeLabel(outcome: ActivityLogEntry['outcome']): {
     case 'replied':
       return { label: 'تم الرد', toneClass: 'text-emerald-700' };
     case 'paused_manual_staff':
-      return { label: 'تدخل يدوي (5 دقائق)', toneClass: 'text-amber-700' };
+      return { label: 'تدخل يدوي (30 ثانية)', toneClass: 'text-amber-700' };
     case 'bot_disabled':
       return { label: 'البوت متوقف', toneClass: 'text-slate-600' };
     case 'error':
@@ -64,9 +64,9 @@ export function ActivitySection({ activity, envStatus }: ActivitySectionProps) {
       ready: envStatus.geminiConfigured,
     },
     {
-      name: 'SUPABASE_URL / SUPABASE_KEY',
-      description: 'ربط قاعدة بيانات معاملات المكتب للبحث بالهاتف أو الاسم',
-      ready: envStatus.supabaseConfigured,
+      name: 'Google Sheets (CSV Read-Only)',
+      description: 'قراءة أوراق المعاملات والمقابلات والاستعلامات مباشرة بدون تعديل',
+      ready: envStatus.googleSheetsConfigured,
     },
     {
       name: 'ADMIN_PASSWORD',
@@ -163,6 +163,17 @@ export function ActivitySection({ activity, envStatus }: ActivitySectionProps) {
                         </p>
                       </td>
                       <td className="py-3 px-4 text-slate-700 max-w-xs">
+                        {entry.isVoiceMessage && (
+                          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 mb-1">
+                            <Mic className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              رسالة صوتية (بصمة)
+                              {typeof entry.voiceDurationSec === 'number' && entry.voiceDurationSec > 0
+                                ? ` · ${entry.voiceDurationSec} ث`
+                                : ''}
+                            </span>
+                          </div>
+                        )}
                         <p className="line-clamp-3 leading-relaxed">{entry.citizenMessage}</p>
                       </td>
                       <td className="py-3 px-4 text-slate-700 max-w-sm">
@@ -171,7 +182,7 @@ export function ActivitySection({ activity, envStatus }: ActivitySectionProps) {
                         </p>
                         {entry.recordsFound > 0 && (
                           <p className="text-xs text-emerald-700 mt-1 tabular-nums">
-                            طابق {entry.recordsFound} سجل من Supabase
+                            طابق {entry.recordsFound} طلب من Google Sheets
                           </p>
                         )}
                       </td>

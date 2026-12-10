@@ -8,13 +8,29 @@ export interface TrainingDirective {
   updatedAt: string;
 }
 
-export interface SupabaseMappingConfig {
-  tableName: string;
+export interface ExtraSheetDisplayColumn {
+  header: string;
+  label: string;
+}
+
+export interface ExtraSheetConfig {
+  id: string;
+  sheetName: string;
+  sectionLabel: string;
+  enabled: boolean;
   nameColumn: string;
+  citizenIdColumn: string;
   phoneColumn: string;
-  ministryColumn: string;
-  statusColumn: string;
-  receiptColumn: string;
+  displayColumns: ExtraSheetDisplayColumn[];
+}
+
+export interface GoogleSheetsConfig {
+  spreadsheetUrl: string;
+  transactionsSheet: string;
+  interviewsSheet: string;
+  inquiriesSheet: string;
+  organizationSheet: string;
+  extraSheets: ExtraSheetConfig[];
 }
 
 export interface OfficeInfoConfig {
@@ -27,11 +43,13 @@ export interface OfficeInfoConfig {
 
 export interface AppConfig {
   botEnabled: boolean;
-  manualPauseMinutes: number;
+  liveTestMode: boolean;
+  voiceRepliesEnabled: boolean;
+  manualPauseSeconds: number;
   officeInfo: OfficeInfoConfig;
   customInstructions: string;
   directives: TrainingDirective[];
-  supabaseMapping: SupabaseMappingConfig;
+  googleSheets: GoogleSheetsConfig;
   updatedAt: string;
 }
 
@@ -57,8 +75,32 @@ export interface ActivityLogEntry {
   citizenMessage: string;
   botReply: string;
   recordsFound: number;
+  responseMode?: 'instant_ram' | 'gemini_fast' | 'fallback';
+  isVoiceMessage?: boolean;
+  voiceDurationSec?: number;
   outcome: 'replied' | 'paused_manual_staff' | 'bot_disabled' | 'error';
   note?: string;
+}
+
+export interface SheetsIndexStatus {
+  lastSyncedAt: string | null;
+  isSyncing: boolean;
+  totalRowsIndexed: number;
+  sheetRowCounts: Record<string, number>;
+  lastSyncError: string | null;
+}
+
+export type QueueLoadLevel = 'idle' | 'normal' | 'moderate' | 'high';
+
+export interface QueueMetrics {
+  pendingCount: number;
+  activeWorkers: number;
+  maxWorkers: number;
+  totalReplied: number;
+  totalEnqueued: number;
+  instantRamReplied: number;
+  geminiFallbackReplied: number;
+  loadLevel: QueueLoadLevel;
 }
 
 export interface BotRuntimeStatus {
@@ -69,9 +111,11 @@ export interface BotRuntimeStatus {
   lastError: string | null;
   lastConnectedAt: string | null;
   pausedChats: PausedChatInfo[];
+  sheetsIndex: SheetsIndexStatus;
+  queue: QueueMetrics;
   envStatus: {
     geminiConfigured: boolean;
-    supabaseConfigured: boolean;
+    googleSheetsConfigured: boolean;
     adminPasswordConfigured: boolean;
     gmailConfigured: boolean;
   };
@@ -92,11 +136,46 @@ export interface SecuritySettingsResponse {
   envPasswordActive: boolean;
 }
 
-export interface SanitizedCitizenRecord {
-  name: string;
+export interface SanitizedTransactionRecord {
+  applicantName: string;
   ministry: string;
+  requestType: string;
+  outgoingNumber: string;
+  outgoingDate: string;
+  completionStatus: string;
+  receiptStatus: string;
+}
+
+export interface SanitizedInterviewRecord {
+  citizenName: string;
+  subject: string;
+  interviewDate: string;
+  interviewTime: string;
   status: string;
-  receipt: string;
+}
+
+export interface SanitizedExtraRecord {
+  sectionLabel: string;
+  sheetName: string;
+  fields: Array<{ label: string; value: string }>;
+}
+
+export interface CitizenLookupBundle {
+  configured: boolean;
+  citizenName: string | null;
+  citizenIds: string[];
+  matchedBy: 'citizen_id' | 'phone' | 'name' | 'none';
+  transactions: SanitizedTransactionRecord[];
+  interviews: SanitizedInterviewRecord[];
+  extraRecords: SanitizedExtraRecord[];
+  registeredInInquiriesOnly: boolean;
+  ambiguousMatch?: boolean;
+  ambiguousPersonCount?: number;
+  ambiguousQueryName?: string;
+  totalRequests: number;
+  sheetsChecked: string[];
+  warnings: string[];
+  error?: string;
 }
 
 export interface DashboardPayload {
@@ -105,16 +184,17 @@ export interface DashboardPayload {
   activity: ActivityLogEntry[];
 }
 
-export interface SupabaseTestResponse {
+export interface SheetsTestResponse {
   ok: boolean;
   message: string;
-  records: SanitizedCitizenRecord[];
-  matchedBy?: string;
+  bundle: CitizenLookupBundle;
+  formattedPreview: string;
 }
 
 export interface SimulationResponse {
   reply: string;
   recordsFound: number;
-  records: SanitizedCitizenRecord[];
-  matchedBy: 'phone' | 'name' | 'none';
+  lookup: CitizenLookupBundle;
+  formattedReport: string;
+  responseMode?: 'instant_ram' | 'gemini_fast' | 'fallback';
 }

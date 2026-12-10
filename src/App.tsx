@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
-  Database,
+  FileSpreadsheet,
   LogOut,
   Mail,
   Menu,
@@ -12,9 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import { ActivitySection } from './components/ActivitySection';
+import { GoogleSheetsSection } from './components/GoogleSheetsSection';
 import { LoginGate } from './components/LoginGate';
 import { SecuritySection } from './components/SecuritySection';
-import { SupabaseSection } from './components/SupabaseSection';
 import { TrainingSection } from './components/TrainingSection';
 import { WhatsAppSection } from './components/WhatsAppSection';
 import {
@@ -24,26 +24,30 @@ import {
   fetchAuthState,
   fetchDashboard,
   fetchWhatsAppStatus,
+  refreshSheetsCache,
+  resumeAllPausedChats,
   resumePausedChat,
   saveConfig,
   simulateBotReply,
-  testSupabase,
+  testGoogleSheets,
   toggleBot,
+  toggleLiveTestMode,
+  toggleVoiceReplies,
 } from './lib/api';
 import type {
   ActivityLogEntry,
   AppConfig,
   AuthStateResponse,
   BotRuntimeStatus,
-  SupabaseMappingConfig,
+  GoogleSheetsConfig,
 } from './types';
 
-type NavTab = 'whatsapp' | 'training' | 'supabase' | 'activity' | 'security';
+type NavTab = 'whatsapp' | 'training' | 'sheets' | 'activity' | 'security';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Smartphone }> = [
   { id: 'whatsapp', label: 'الربط والتشغيل', icon: Smartphone },
   { id: 'training', label: 'التدريب والأوامر', icon: MessageSquareText },
-  { id: 'supabase', label: 'قاعدة بيانات Supabase', icon: Database },
+  { id: 'sheets', label: 'ملف Google Sheets', icon: FileSpreadsheet },
   { id: 'activity', label: 'سجل الاستعلامات', icon: Activity },
   { id: 'security', label: 'الأمان وبريد Gmail', icon: Mail },
 ];
@@ -198,6 +202,43 @@ export default function App() {
     }
   }
 
+  async function handleToggleLiveTestMode(enabled: boolean) {
+    if (!token) return;
+    try {
+      const res = await toggleLiveTestMode(token, enabled);
+      setConfig(res.config);
+      setStatus(res.status);
+      showNotice(
+        'success',
+        enabled
+          ? 'تم تفعيل وضع الاختبار المباشر وإلغاء الإيقاف المؤقت — لن يتوقف البوت عند رسائلك.'
+          : 'تم التحويل لوضع الدوام الفعلي (إيقاف 30 ثانية عند رد موظف المكتب يدوياً).'
+      );
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        showNotice('error', err instanceof Error ? err.message : 'تعذر تغيير وضع الاختبار.');
+      }
+    }
+  }
+
+  async function handleToggleVoiceReplies(enabled: boolean) {
+    if (!token) return;
+    try {
+      const res = await toggleVoiceReplies(token, enabled);
+      setConfig(res.config);
+      showNotice(
+        'success',
+        enabled
+          ? 'تم تفعيل الاستماع والرد على الرسائل الصوتية (البصمات) فوراً.'
+          : 'تم إيقاف الرد على الرسائل الصوتية (البصمات) مؤقتاً.'
+      );
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        showNotice('error', err instanceof Error ? err.message : 'تعذر تحديث إعداد البصمات الصوتية.');
+      }
+    }
+  }
+
   async function handleResumePausedChat(jid: string) {
     if (!token) return;
     try {
@@ -207,6 +248,24 @@ export default function App() {
     } catch (err) {
       if (!handleAuthError(err)) {
         showNotice('error', err instanceof Error ? err.message : 'تعذر استئناف المحادثة.');
+      }
+    }
+  }
+
+  async function handleResumeAllChats() {
+    if (!token) return;
+    try {
+      const res = await resumeAllPausedChats(token);
+      setStatus(res.status);
+      showNotice(
+        'success',
+        res.clearedCount > 0
+          ? `تم إلغاء الإيقاف المؤقت لـ ${res.clearedCount} محادثة فوراً.`
+          : 'لا توجد محادثات موقوفة حالياً — جميع المحادثات نشطة.'
+      );
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        showNotice('error', err instanceof Error ? err.message : 'تعذر إلغاء الإيقاف المؤقت.');
       }
     }
   }
@@ -224,8 +283,21 @@ export default function App() {
     }
   }
 
-  async function handleSaveSupabaseMapping(mapping: SupabaseMappingConfig) {
-    await handleSaveConfig({ supabaseMapping: mapping });
+  async function handleSaveSheets(sheetsConfig: GoogleSheetsConfig) {
+    await handleSaveConfig({ googleSheets: sheetsConfig });
+  }
+
+  async function handleRefreshSheetsCache() {
+    if (!token) return;
+    try {
+      const res = await refreshSheetsCache(token);
+      setStatus((prev) => (prev ? { ...prev, sheetsIndex: res.sheetsIndex } : prev));
+      showNotice('success', res.message);
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        showNotice('error', err instanceof Error ? err.message : 'تعذر تحديث البيانات.');
+      }
+    }
   }
 
   function handleLogout() {
@@ -449,9 +521,12 @@ export default function App() {
                   config={config}
                   status={status}
                   onToggleBot={handleToggleBot}
+                  onToggleLiveTestMode={handleToggleLiveTestMode}
+                  onToggleVoiceReplies={handleToggleVoiceReplies}
                   onConnect={handleConnectWhatsApp}
                   onDisconnect={handleDisconnectWhatsApp}
                   onResumeChat={handleResumePausedChat}
+                  onResumeAllChats={handleResumeAllChats}
                 />
               )}
 
@@ -463,12 +538,13 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'supabase' && (
-                <SupabaseSection
+              {activeTab === 'sheets' && (
+                <GoogleSheetsSection
                   config={config}
-                  supabaseEnvConfigured={status.envStatus.supabaseConfigured}
-                  onSaveMapping={handleSaveSupabaseMapping}
-                  onTestConnection={(payload) => testSupabase(token, payload)}
+                  sheetsIndex={status.sheetsIndex}
+                  onSaveSheets={handleSaveSheets}
+                  onTestSheets={(payload) => testGoogleSheets(token, payload)}
+                  onRefreshCache={handleRefreshSheetsCache}
                 />
               )}
 

@@ -1,22 +1,31 @@
 import { useState } from 'react';
 import {
-  PauseCircle,
+  CheckCheck,
+  Gauge,
+  Layers,
+  Mic,
+  MicOff,
   Play,
   Power,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Smartphone,
   Unlink,
+  Zap,
 } from 'lucide-react';
-import type { AppConfig, BotRuntimeStatus } from '../types';
+import type { AppConfig, BotRuntimeStatus, QueueLoadLevel } from '../types';
 
 interface WhatsAppSectionProps {
   config: AppConfig;
   status: BotRuntimeStatus;
   onToggleBot: (enabled: boolean) => Promise<void>;
+  onToggleLiveTestMode: (enabled: boolean) => Promise<void>;
+  onToggleVoiceReplies: (enabled: boolean) => Promise<void>;
   onConnect: () => Promise<void>;
   onDisconnect: () => Promise<void>;
   onResumeChat: (jid: string) => Promise<void>;
+  onResumeAllChats: () => Promise<void>;
 }
 
 function getConnectionMeta(state: BotRuntimeStatus['connectionState']): {
@@ -28,7 +37,7 @@ function getConnectionMeta(state: BotRuntimeStatus['connectionState']): {
     case 'connected':
       return {
         label: 'متصل بنجاح',
-        description: 'رقم الواتساب مربوط ويعمل في الخلفية لاستقبال رسائل الخاص.',
+        description: 'رقم الواتساب مربوط ويعمل في الخلفية لاستقبال رسائل الخاص بسرعة فورية.',
         toneClass: 'text-emerald-700',
       };
     case 'qr_ready':
@@ -64,23 +73,90 @@ function formatCountdown(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+function getQueueLoadMeta(level: QueueLoadLevel): {
+  label: string;
+  toneClass: string;
+  borderClass: string;
+} {
+  switch (level) {
+    case 'high':
+      return {
+        label: 'ضغط عالٍ (حماية الحظر نشطة)',
+        toneClass: 'text-red-700',
+        borderClass: 'border-red-200 bg-red-50/40',
+      };
+    case 'moderate':
+      return {
+        label: 'ضغط متوسط (طابور نشط)',
+        toneClass: 'text-amber-800',
+        borderClass: 'border-amber-200 bg-amber-50/40',
+      };
+    case 'normal':
+      return {
+        label: 'ضغط طبيعي (جاري المعالجة)',
+        toneClass: 'text-emerald-800',
+        borderClass: 'border-emerald-200 bg-emerald-50/40',
+      };
+    default:
+      return {
+        label: 'هادئ (جاهز لاستقبال 200+ رسالة)',
+        toneClass: 'text-slate-900',
+        borderClass: 'border-slate-200 bg-white',
+      };
+  }
+}
+
 export function WhatsAppSection({
   config,
   status,
   onToggleBot,
+  onToggleLiveTestMode,
+  onToggleVoiceReplies,
   onConnect,
   onDisconnect,
   onResumeChat,
+  onResumeAllChats,
 }: WhatsAppSectionProps) {
-  const [busyAction, setBusyAction] = useState<'toggle' | 'connect' | 'disconnect' | null>(null);
+  const [busyAction, setBusyAction] = useState<
+    'toggle' | 'testMode' | 'voiceReplies' | 'connect' | 'disconnect' | 'resumeAll' | null
+  >(null);
   const [resumingJid, setResumingJid] = useState<string | null>(null);
 
   const connectionMeta = getConnectionMeta(status.connectionState);
+  const queueMetrics = status.queue ?? {
+    pendingCount: 0,
+    activeWorkers: 0,
+    maxWorkers: 3,
+    totalReplied: 0,
+    totalEnqueued: 0,
+    instantRamReplied: 0,
+    geminiFallbackReplied: 0,
+    loadLevel: 'idle' as QueueLoadLevel,
+  };
+  const loadMeta = getQueueLoadMeta(queueMetrics.loadLevel);
 
   async function handleToggle() {
     setBusyAction('toggle');
     try {
       await onToggleBot(!config.botEnabled);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleToggleTestMode() {
+    setBusyAction('testMode');
+    try {
+      await onToggleLiveTestMode(!config.liveTestMode);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleToggleVoice() {
+    setBusyAction('voiceReplies');
+    try {
+      await onToggleVoiceReplies(!config.voiceRepliesEnabled);
     } finally {
       setBusyAction(null);
     }
@@ -113,6 +189,15 @@ export function WhatsAppSection({
     }
   }
 
+  async function handleResumeAll() {
+    setBusyAction('resumeAll');
+    try {
+      await onResumeAllChats();
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   return (
     <div className="space-y-8">
       {/* Top Operational Summary Strip */}
@@ -124,12 +209,10 @@ export function WhatsAppSection({
               config.botEnabled ? 'text-emerald-800' : 'text-red-700'
             }`}
           >
-            {config.botEnabled ? 'يعمل الآن' : 'متوقف مؤقتاً'}
+            {config.botEnabled ? 'يعمل الآن (بحث فوري)' : 'متوقف مؤقتاً'}
           </p>
-          <p className="text-xs text-slate-500 mt-2">
-            {config.botEnabled
-              ? 'يرد فوراً على رسائل الخاص باللهجة العراقية.'
-              : 'لن يرد البوت على أي محادثة حتى إعادة تشغيله.'}
+          <p className="text-xs text-slate-500 mt-2 tabular-nums">
+            السجلات المفهرسة بالذاكرة: {status.sheetsIndex.totalRowsIndexed} سجل
           </p>
         </div>
 
@@ -144,20 +227,90 @@ export function WhatsAppSection({
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-6">
-          <p className="text-xs font-medium text-slate-500">محادثات بيد الموظف (إيقاف 5 دقائق)</p>
-          <p className="text-xl font-bold text-slate-900 mt-2 tabular-nums">
-            {status.pausedChats.length} محادثة
+          <p className="text-xs font-medium text-slate-500">وضع الاختبار المباشر</p>
+          <p
+            className={`text-xl font-bold mt-2 ${
+              config.liveTestMode ? 'text-emerald-800' : 'text-slate-900'
+            }`}
+          >
+            {config.liveTestMode
+              ? 'مفعّل (لا يتوقف عند رسائلك)'
+              : `وضع الدوام (إيقاف ${config.manualPauseSeconds} ثانية)`}
           </p>
-          <p className="text-xs text-slate-500 mt-2">
-            يتوقف الرد تلقائياً عند إرسال أي رد يدوي من هاتف المكتب.
+          <p className="text-xs text-slate-500 mt-2 tabular-nums">
+            المحادثات الموقوفة حالياً: {status.pausedChats.length}
           </p>
         </div>
       </div>
 
-      {/* Main Control Grid: Bot Switch + WhatsApp QR Linking */}
+      {/* Live High-Concurrency Queue & Anti-Ban Load Monitor */}
+      <div className={`border rounded-xl p-5 ${loadMeta.borderClass}`}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200/80">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">
+              طابور الرسائل الذكي وحماية الضغط العالي (Anti-Ban)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              استقبال فوري بدون إسقاط للرسائل عبر {queueMetrics.maxWorkers} عمال متوازيين مع فاصل إرسال آمن (0.8 – 1.2 ثانية) لحماية الرقم من الحظر.
+            </p>
+          </div>
+          <span className="text-xs font-medium text-slate-600 tabular-nums shrink-0">
+            العمال النشطون الآن: {queueMetrics.activeWorkers} / {queueMetrics.maxWorkers}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-4">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+              <Layers className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-xs text-slate-500 font-medium">الرسائل في الطابور حالياً</p>
+              <p className="text-2xl font-bold text-slate-900 mt-0.5 tabular-nums">
+                {queueMetrics.pendingCount}
+              </p>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                إجمالي المستلمة: {queueMetrics.totalEnqueued}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-800 flex items-center justify-center shrink-0">
+              <CheckCheck className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-xs text-slate-500 font-medium">الرسائل التي تم الرد عليها</p>
+              <p className="text-2xl font-bold text-emerald-800 mt-0.5 tabular-nums">
+                {queueMetrics.totalReplied}
+              </p>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                بحث فوري من الذاكرة (بدون AI): {queueMetrics.instantRamReplied}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+              <Gauge className="w-4 h-4" />
+            </div>
+            <div>
+              <p className="text-xs text-slate-500 font-medium">حالة الضغط الحالية</p>
+              <p className={`text-base font-bold mt-1 ${loadMeta.toneClass}`}>
+                {loadMeta.label}
+              </p>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                ردود احتياطية عند الذروة: {queueMetrics.geminiFallbackReplied}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Control Grid: Bot Switch + Live Test Mode + WhatsApp QR Linking */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left/Start Control Column */}
         <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+          {/* Master Bot Switch */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-200">
             <div>
               <h2 className="text-lg font-bold text-slate-900">التحكم الفوري بتشغيل البوت</h2>
@@ -186,6 +339,77 @@ export function WhatsAppSection({
             </button>
           </div>
 
+          {/* Direct Live Test Mode Control */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-200">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                وضع الاختبار المباشر (عدم إيقاف البوت عند رسائلي)
+              </h3>
+              <p className="text-sm text-slate-600 mt-1 leading-relaxed">
+                {config.liveTestMode
+                  ? 'مفعّل حالياً: لن يتوقف البوت عند إرسال رسائل تجريبية من رقمك أو عند ردك اليدوي، ويمكنك تجربته مباشرة حتى على محادثة رقمك نفسه.'
+                  : `متوقف (وضع الدوام الفعلي): إذا رد موظف المكتب يدوياً من الهاتف على أي مراجع، يتوقف البوت في محادثة ذلك الشخص لمدة ${config.manualPauseSeconds} ثانية فقط.`}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleTestMode}
+              disabled={busyAction !== null}
+              className={`h-10 px-4 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                config.liveTestMode
+                  ? 'bg-emerald-900 hover:bg-emerald-800 text-white'
+                  : 'border border-slate-300 bg-white hover:bg-slate-50 text-slate-900'
+              }`}
+            >
+              <Zap className="w-4 h-4" />
+              <span>
+                {busyAction === 'testMode'
+                  ? 'جاري التحديث...'
+                  : config.liveTestMode
+                    ? 'مفعّل · تعطيل لوضع الدوام'
+                    : 'تفعيل وضع الاختبار المباشر'}
+              </span>
+            </button>
+          </div>
+
+          {/* Voice Note (PTT) Listening & Reply Toggle */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-200">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">
+                الرد على الرسائل الصوتية (البصمات)
+              </h3>
+              <p className="text-sm text-slate-600 mt-1 leading-relaxed">
+                {config.voiceRepliesEnabled
+                  ? 'مفعّل حالياً: يستمع البوت لبصمات المواطنين باللهجة العراقية ويفهم السؤال أو يستخرج الاسم للبحث الفوري في سجل المعاملات.'
+                  : 'متوقف حالياً: سيتجاهل البوت الرسائل الصوتية (البصمات) ويكتفي بالرد على الرسائل النصية فقط.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleVoice}
+              disabled={busyAction !== null}
+              className={`h-10 px-4 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                config.voiceRepliesEnabled
+                  ? 'bg-emerald-900 hover:bg-emerald-800 text-white'
+                  : 'border border-slate-300 bg-white hover:bg-slate-50 text-slate-900'
+              }`}
+            >
+              {config.voiceRepliesEnabled ? (
+                <Mic className="w-4 h-4" />
+              ) : (
+                <MicOff className="w-4 h-4 text-slate-500" />
+              )}
+              <span>
+                {busyAction === 'voiceReplies'
+                  ? 'جاري التحديث...'
+                  : config.voiceRepliesEnabled
+                    ? 'مفعّل · إيقاف البصمات'
+                    : 'تفعيل الرد على البصمات'}
+              </span>
+            </button>
+          </div>
+
+          {/* WhatsApp Number Linking */}
           <div className="space-y-4">
             <h3 className="text-base font-semibold text-slate-900">إدارة رقم الواتساب المرتبط</h3>
             <p className="text-sm text-slate-600 leading-relaxed">
@@ -241,23 +465,6 @@ export function WhatsAppSection({
                     : 'فصل الرقم الحالي وعرض QR جديد'}
                 </span>
               </button>
-            </div>
-          </div>
-
-          <div className="pt-6 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs text-slate-600">
-            <div>
-              <p className="font-semibold text-slate-900 mb-1">الرد على المحادثات الخاصة فقط</p>
-              <p className="leading-relaxed">
-                يتجاهل النظام تلقائياً جميع المجموعات والقنوات والحالات، ويرد فقط على رسائل
-                المواطنين المباشرة على الخاص.
-              </p>
-            </div>
-            <div>
-              <p className="font-semibold text-slate-900 mb-1">احترام تدخل موظف المكتب</p>
-              <p className="leading-relaxed">
-                عند إرسال أي رد يدوي من هاتف المكتب في محادثة معينة، يتوقف البوت عن تلك المحادثة
-                لمدة {config.manualPauseMinutes} دقائق ثم يعود تلقائياً.
-              </p>
             </div>
           </div>
         </div>
@@ -319,23 +526,36 @@ export function WhatsAppSection({
         </div>
       </div>
 
-      {/* Active 5-Minute Manual Staff Override Table */}
+      {/* Active 5-Minute Manual Staff Override Table + Instant Resume All */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-bold text-slate-900">
               المحادثات المتوقفة مؤقتاً بسبب رد موظف المكتب
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              تعود للعمل الآلي تلقائياً بعد انتهاء مدة 5 دقائق، أو يمكنك استئنافها فوراً من هنا.
+              تتوقف فقط عند إيقاف "وضع الاختبار المباشر" وتدخل موظف المكتب يدوياً، وتعود تلقائياً بعد{' '}
+              {config.manualPauseSeconds} ثانية.
             </p>
           </div>
-          <PauseCircle className="w-5 h-5 text-slate-400 shrink-0" />
+          <button
+            type="button"
+            onClick={handleResumeAll}
+            disabled={busyAction !== null}
+            className="h-9 px-3.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-emerald-800" />
+            <span>
+              {busyAction === 'resumeAll'
+                ? 'جاري الإلغاء...'
+                : 'إلغاء الإيقاف المؤقت لكل المحادثات'}
+            </span>
+          </button>
         </div>
 
         {status.pausedChats.length === 0 ? (
           <div className="px-6 py-8 text-center text-sm text-slate-500">
-            لا توجد محادثات موقوفة يدوياً في هذه اللحظة. جميع محادثات الخاص مفعّلة للاستجابة.
+            لا توجد محادثات موقوفة حالياً. البوت جاهز للرد الفوري على جميع محادثات الخاص.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -364,7 +584,7 @@ export function WhatsAppSection({
                         className="h-8 px-3 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-800 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60"
                       >
                         <Play className="w-3.5 h-3.5 text-emerald-800" />
-                        <span>استئناف البوت الآن</span>
+                        <span>إعادة تفعيل البوت فوراً</span>
                       </button>
                     </td>
                   </tr>

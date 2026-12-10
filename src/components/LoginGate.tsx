@@ -282,14 +282,14 @@ export function LoginGate({ authState, onAuthenticated }: LoginGateProps) {
                     : 'دخول إلى لوحة التحكم'}
               </button>
 
-              {mode === 'login' && !authState.envPasswordActive && (
+              {mode === 'login' && (
                 <div className="pt-2 text-center">
                   <button
                     type="button"
                     onClick={() => switchMode('forgot_request')}
                     className="text-sm font-medium text-emerald-800 hover:text-emerald-950 underline underline-offset-4 cursor-pointer"
                   >
-                    نسيت كلمة المرور؟ إرسال رمز الاستعادة إلى Gmail
+                    هل نسيت كلمة المرور؟ إرسال رمز الاستعادة إلى الإيميل
                   </button>
                 </div>
               )}
@@ -474,8 +474,8 @@ export function LoginGate({ authState, onAuthenticated }: LoginGateProps) {
               إدارة استعلامات المواطنين والرد الفوري عبر واتساب
             </h2>
             <p className="text-sm text-slate-200 mt-3 leading-relaxed">
-              منصة إدارية موحدة للرد باللهجة العراقية الدارجة على المحادثات الخاصة، ومتابعة حالة
-              المعاملات من سجل Supabase مع استعادة كلمة المرور عبر بريد Gmail المرتبط.
+              منصة إدارية موحدة للرد باللهجة العراقية الدارجة على المحادثات الخاصة، والبحث الذكي
+              المباشر في ملف Google Sheets للقراءة فقط مع استعادة كلمة المرور عبر الإيميل.
             </p>
 
             <div className="mt-8 pt-6 border-t border-white/15 grid grid-cols-3 gap-6">
@@ -485,7 +485,7 @@ export function LoginGate({ authState, onAuthenticated }: LoginGateProps) {
               </div>
               <div>
                 <p className="text-xs text-slate-300">التدخل اليدوي</p>
-                <p className="text-sm font-semibold text-white mt-1 tabular-nums">إيقاف 5 دقائق تلقائياً</p>
+                <p className="text-sm font-semibold text-white mt-1 tabular-nums">إيقاف 30 ثانية تلقائياً</p>
               </div>
               <div>
                 <p className="text-xs text-slate-300">الاسترداد الآمن</p>

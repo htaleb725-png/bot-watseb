@@ -388,8 +388,8 @@ export function TrainingSection({ config, onSaveConfig, onSimulate }: TrainingSe
         <div>
           <h2 className="text-lg font-bold text-slate-900">اختبار رد موظف الاستعلامات مباشرة</h2>
           <p className="text-sm text-slate-600 mt-1">
-            جرّب كتابة رسالة كمواطن للتأكد من التزام الرد باللهجة العراقية وتوجيهاتك المحفوظة
-            ونتائج البحث من Supabase.
+            جرّب كتابة رسالة كمواطن (باسمه أو رقم هاتفه أو رقمه التعريفي ONA) للتأكد من التزام الرد
+            باللهجة العراقية وتوجيهاتك المحفوظة ونتائج البحث من Google Sheets.
           </p>
         </div>
 
