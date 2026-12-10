@@ -42,8 +42,7 @@ import type { AppConfig, GoogleSheetsConfig } from './server/types.ts';
 import { whatsappBot } from './server/whatsappBot.ts';
 
 const isProduction = process.env.NODE_ENV === 'production';
-const defaultPort = isProduction || Boolean(process.env.RENDER) ? 10000 : 3000;
-const PORT = Number(process.env.PORT || defaultPort);
+const PORT = Number(process.env.PORT || 3000);
 
 function getClientIp(req: Request): string {
   const forwarded = req.headers['x-forwarded-for'];

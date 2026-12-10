@@ -1,30 +1,27 @@
 FROM node:22-slim
 
-# Hugging Face Spaces runs containers as non-root UID 1000
-RUN useradd -m -u 1000 user || true
-
 WORKDIR /app
 
-# Install dependencies first for optimal Docker layer caching
-COPY --chown=1000:1000 package.json ./
-RUN npm install --no-audit --no-fund
+# Install dependencies cleanly (including devDependencies for Vite build)
+COPY --chown=node:node package.json ./
+RUN npm install --include=dev --no-audit --no-fund
 
-# Copy project source and build the frontend dashboard
-COPY --chown=1000:1000 . .
+# Copy project source and build frontend assets
+COPY --chown=node:node . .
 RUN npm run build
 
-# Ensure persistent runtime directory for WhatsApp session & config is writable by UID 1000
-RUN mkdir -p /app/data && chown -R 1000:1000 /app
+# Ensure runtime data directory (WhatsApp session & config) is writable by built-in non-root user
+RUN mkdir -p /app/data && chown -R node:node /app
 
-USER 1000
+USER node
 
 ENV NODE_ENV=production
-ENV PORT=7860
+ENV PORT=3000
 ENV DATA_DIR=/app/data
 
-EXPOSE 7860
+EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:7860/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 CMD ["npm", "start"]
