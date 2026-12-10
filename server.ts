@@ -41,8 +41,9 @@ import {
 import type { AppConfig, GoogleSheetsConfig } from './server/types.ts';
 import { whatsappBot } from './server/whatsappBot.ts';
 
-const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const defaultPort = isProduction || Boolean(process.env.SPACE_ID) ? 7860 : 3000;
+const PORT = Number(process.env.PORT || defaultPort);
 
 function getClientIp(req: Request): string {
   const forwarded = req.headers['x-forwarded-for'];
@@ -72,9 +73,20 @@ async function startServer(): Promise<void> {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
 
-  // Public health check for Render / Koyeb / uptime monitors
+  // Public health check endpoints for Hugging Face Spaces, Render, Koyeb, and 24/7 uptime monitors
+  app.get('/health', (_req: Request, res: Response) => {
+    const botStatus = whatsappBot.getStatus();
+    res.status(200).json({
+      ok: true,
+      status: 'alive',
+      service: 'ona-whatsapp-bot',
+      whatsapp: botStatus.connectionState,
+      uptimeSeconds: Math.floor(process.uptime()),
+    });
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.status(200).json({ ok: true });
   });
 
   // Public auth state check (returns safe booleans and masked recovery email hint only)
@@ -478,6 +490,15 @@ async function startServer(): Promise<void> {
     app.use(express.static(distDir));
     app.get('/{*splat}', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    app.get('/', (_req: Request, res: Response) => {
+      res
+        .status(200)
+        .type('html')
+        .send(
+          '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>مكتب النائب علا الناشي</title><body style="font-family:sans-serif;padding:2rem;text-align:center"><h1>بوت واتساب مكتب النائب علا الناشي يعمل بنجاح</h1><p>الخدمة نشطة — مسار الفحص: <a href="/health">/health</a></p></body></html>'
+        );
     });
   }
 
