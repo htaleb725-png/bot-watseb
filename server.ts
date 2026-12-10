@@ -42,7 +42,7 @@ import type { AppConfig, GoogleSheetsConfig } from './server/types.ts';
 import { whatsappBot } from './server/whatsappBot.ts';
 
 const isProduction = process.env.NODE_ENV === 'production';
-const defaultPort = isProduction || Boolean(process.env.SPACE_ID) ? 7860 : 3000;
+const defaultPort = isProduction || Boolean(process.env.RENDER) ? 10000 : 3000;
 const PORT = Number(process.env.PORT || defaultPort);
 
 function getClientIp(req: Request): string {

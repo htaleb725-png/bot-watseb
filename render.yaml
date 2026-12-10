@@ -1,29 +1,25 @@
 services:
   - type: web
     name: ola-alnashi-office-assistant
-    env: node
-    plan: starter
-    buildCommand: npm install && npm run build
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
-    healthCheckPath: /api/health
+    healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: 22.18.0
       - key: GEMINI_API_KEY
+        sync: false
+      - key: ADMIN_PASSWORD
         sync: false
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY
         sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
       - key: GMAIL_USER
         sync: false
       - key: GMAIL_APP_PASSWORD
         sync: false
-      - key: DATA_DIR
-        value: /var/data
-    disk:
-      name: office-bot-data
-      mountPath: /var/data
-      sizeGB: 1
