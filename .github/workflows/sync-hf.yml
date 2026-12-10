@@ -19,9 +19,12 @@ jobs:
           git config --global user.email "bot-sync@users.noreply.github.com"
           git config --global user.name "GitHub Actions Sync"
           git config --global lfs.locksverify false
-          git lfs install
-          git lfs migrate import --everything --include="*.jpg,*.jpeg,*.png,*.gif,*.webp,*.avif,*.ico,*.bmp,*.pdf,*.woff,*.woff2,*.ttf,*.otf,*.mp3,*.ogg,*.wav,*.mp4,*.zip,*.bin"
+          git lfs install --force
+          git add -A
+          git commit -m "Sync LFS and files" --allow-empty
+          git reset --hard HEAD
+          git lfs migrate import --everything --yes --include="*.jpg,*.jpeg,*.png,*.gif,*.webp,*.avif,*.ico,*.bmp,*.pdf,*.woff,*.woff2,*.ttf,*.otf,*.mp3,*.ogg,*.wav,*.mp4,*.zip,*.bin"
           git remote remove hf 2>/dev/null || true
           git remote add hf https://Ali6ooon6:${HF_TOKEN}@huggingface.co/spaces/Ali6ooon6/ona-whatsapp-bot
           git lfs push --all hf HEAD
-          git push --force hf HEAD:main
+          git push hf HEAD:refs/heads/main --force
