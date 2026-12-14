@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Plus, Save, Send, Trash2 } from 'lucide-react';
+import { ExternalLink, Plus, Save, Send, Trash2 } from 'lucide-react';
 import { ApiError } from '../lib/api';
 import type {
   AppConfig,
@@ -452,6 +452,20 @@ export function TrainingSection({ config, onSaveConfig, onSimulate }: TrainingSe
             <p className="text-sm text-slate-900 whitespace-pre-line leading-relaxed">
               {simResult.reply}
             </p>
+            {simResult.cardUrl && (
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-between gap-3">
+                <span className="text-xs text-slate-600">تم إصدار بطاقة رقمية تفاعلية لهذا الطلب</span>
+                <a
+                  href={simResult.cardUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="h-9 px-3.5 rounded-lg bg-emerald-900 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>معاينة البطاقة الرقمية</span>
+                </a>
+              </div>
+            )}
           </div>
         )}
       </section>

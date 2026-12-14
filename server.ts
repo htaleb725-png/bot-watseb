@@ -24,6 +24,7 @@ import {
   verifyAdminToken,
   verifyResetCodeAndUpdatePassword,
 } from './server/configStore.ts';
+import { getDigitalCardById, rememberPublicBaseUrl } from './server/digitalCardStore.ts';
 import { generateReceptionistReply } from './server/geminiReceptionist.ts';
 import {
   getConfiguredGmailUser,
@@ -72,6 +73,20 @@ async function startServer(): Promise<void> {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
 
+  // Capture live public origin automatically when APP_URL env is not explicitly set
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    const host = req.get('host');
+    if (host) {
+      const forwardedProto = req.headers['x-forwarded-proto'];
+      const proto =
+        typeof forwardedProto === 'string' && forwardedProto.trim().length > 0
+          ? forwardedProto.split(',')[0]!.trim()
+          : req.protocol || 'https';
+      rememberPublicBaseUrl(`${proto}://${host}`);
+    }
+    next();
+  });
+
   // Public health check endpoints for Hugging Face Spaces, Render, Koyeb, and 24/7 uptime monitors
   app.get('/health', (_req: Request, res: Response) => {
     const botStatus = whatsappBot.getStatus();
@@ -86,6 +101,20 @@ async function startServer(): Promise<void> {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
+  });
+
+  // Public read-only endpoint for verified Digital Inquiry Cards (protected by unguessable 96-bit token)
+  app.get('/api/cards/:id', (req: Request, res: Response) => {
+    const cardId = typeof req.params.id === 'string' ? req.params.id : '';
+    const card = getDigitalCardById(cardId);
+    if (!card) {
+      res.status(404).json({
+        error: 'عذراً، رابط البطاقة الرقمية غير صالح أو انتهت صلاحيته. يرجى إعادة الاستعلام عبر واتساب المكتب.',
+      });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ card });
   });
 
   // Public auth state check (returns safe booleans and masked recovery email hint only)
@@ -410,6 +439,10 @@ async function startServer(): Promise<void> {
         typeof body.customInstructions === 'string' ? body.customInstructions : undefined,
       directives: Array.isArray(body.directives) ? body.directives : undefined,
       googleSheets: body.googleSheets,
+      cardSettings:
+        body.cardSettings && typeof body.cardSettings === 'object'
+          ? body.cardSettings
+          : undefined,
     });
 
     if (body.liveTestMode === true) {

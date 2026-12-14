@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AppConfig,
+  DigitalCardFieldConfig,
+  DigitalCardFieldKey,
+  DigitalCardSettings,
+  DigitalCardTheme,
   ExtraSheetConfig,
   GoogleSheetsConfig,
   MpPresenceStatus,
@@ -31,6 +35,130 @@ function getConfigFilePath(): string {
   return path.join(getDataDir(), 'config.json');
 }
 
+const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+const VALID_CARD_THEMES: DigitalCardTheme[] = ['classic', 'modern', 'compact'];
+
+const DEFAULT_CARD_FIELDS: DigitalCardFieldConfig[] = [
+  { key: 'citizenName', label: 'الاسم الكامل', visible: true },
+  { key: 'requestType', label: 'نوع الطلب / المعاملة', visible: true },
+  { key: 'ministry', label: 'الوزارة / الجهة', visible: true },
+  { key: 'referenceNumber', label: 'رقم القيد / الصادر وتاريخه', visible: true },
+  { key: 'status', label: 'الحالة الحالية', visible: true },
+  { key: 'receiptStatus', label: 'حالة الاستلام', visible: true },
+  { key: 'publicNote', label: 'ملاحظات عامة للمراجع', visible: false },
+];
+
+export const DEFAULT_WHATSAPP_CARD_TEMPLATE = [
+  'أهلاً وسهلاً بك أخي/أختي {name}، وياك مكتب النائب علا الناشي.',
+  'تم التحقق من طلبك المسجّل لدينا بالتفاصيل التالية:',
+  '',
+  '{details}',
+  '',
+  '{closing}',
+  '',
+  'البطاقة الرقمية التفاعلية لطلبك (للحفظ والمشاركة):',
+  '{card_url}',
+].join('\n');
+
+export function createDefaultCardSettings(): DigitalCardSettings {
+  return {
+    theme: 'classic',
+    primaryColor: '#064e3b',
+    secondaryColor: '#b45309',
+    headerTitle: 'مكتب النائب علا الناشي',
+    headerSubtitle: 'مكتب النائب علا الناشي – متابعة طلبات المواطنين',
+    closingMessage:
+      'نؤكد لكم حرص مكتب النائب علا الناشي على متابعة معاملتكم بكل اهتمام وأمانة، ونسعد دائماً بخدمتكم واستقبالكم في مقر المكتب.',
+    publicNoteText:
+      'لأي استفسار إضافي بخصوص معاملتك، يسعدنا تواصلك معنا أو مراجعة مقر المكتب خلال أوقات الدوام الرسمي.',
+    showOfficeFooter: true,
+    fields: DEFAULT_CARD_FIELDS.map((f) => ({ ...f })),
+    whatsappTemplate: DEFAULT_WHATSAPP_CARD_TEMPLATE,
+  };
+}
+
+function sanitizeCardSettings(raw: Partial<DigitalCardSettings> | undefined): DigitalCardSettings {
+  const defaults = createDefaultCardSettings();
+  if (!raw || typeof raw !== 'object') {
+    return defaults;
+  }
+
+  const theme: DigitalCardTheme =
+    raw.theme && VALID_CARD_THEMES.includes(raw.theme) ? raw.theme : defaults.theme;
+
+  const primaryColor =
+    typeof raw.primaryColor === 'string' && HEX_COLOR_REGEX.test(raw.primaryColor.trim())
+      ? raw.primaryColor.trim().toLowerCase()
+      : defaults.primaryColor;
+
+  const secondaryColor =
+    typeof raw.secondaryColor === 'string' && HEX_COLOR_REGEX.test(raw.secondaryColor.trim())
+      ? raw.secondaryColor.trim().toLowerCase()
+      : defaults.secondaryColor;
+
+  const allowedKeys = new Set<DigitalCardFieldKey>(DEFAULT_CARD_FIELDS.map((f) => f.key));
+  const defaultByKey = new Map<DigitalCardFieldKey, DigitalCardFieldConfig>(
+    DEFAULT_CARD_FIELDS.map((f) => [f.key, f])
+  );
+
+  const sanitizedFields: DigitalCardFieldConfig[] = [];
+  const seenKeys = new Set<DigitalCardFieldKey>();
+
+  if (Array.isArray(raw.fields)) {
+    for (const item of raw.fields) {
+      if (!item || typeof item !== 'object') continue;
+      const key = item.key as DigitalCardFieldKey;
+      if (!allowedKeys.has(key) || seenKeys.has(key)) continue;
+      const fallback = defaultByKey.get(key)!;
+      seenKeys.add(key);
+      sanitizedFields.push({
+        key,
+        label:
+          typeof item.label === 'string' && item.label.trim().length > 0
+            ? item.label.trim().slice(0, 60)
+            : fallback.label,
+        visible: typeof item.visible === 'boolean' ? item.visible : fallback.visible,
+      });
+    }
+  }
+
+  for (const fallback of DEFAULT_CARD_FIELDS) {
+    if (!seenKeys.has(fallback.key)) {
+      sanitizedFields.push({ ...fallback });
+    }
+  }
+
+  return {
+    theme,
+    primaryColor,
+    secondaryColor,
+    headerTitle:
+      typeof raw.headerTitle === 'string' && raw.headerTitle.trim().length > 0
+        ? raw.headerTitle.trim().slice(0, 120)
+        : defaults.headerTitle,
+    headerSubtitle:
+      typeof raw.headerSubtitle === 'string' && raw.headerSubtitle.trim().length > 0
+        ? raw.headerSubtitle.trim().slice(0, 180)
+        : defaults.headerSubtitle,
+    closingMessage:
+      typeof raw.closingMessage === 'string' && raw.closingMessage.trim().length > 0
+        ? raw.closingMessage.trim().slice(0, 500)
+        : defaults.closingMessage,
+    publicNoteText:
+      typeof raw.publicNoteText === 'string'
+        ? raw.publicNoteText.trim().slice(0, 300)
+        : defaults.publicNoteText,
+    showOfficeFooter:
+      typeof raw.showOfficeFooter === 'boolean' ? raw.showOfficeFooter : defaults.showOfficeFooter,
+    fields: sanitizedFields,
+    whatsappTemplate:
+      typeof raw.whatsappTemplate === 'string' && raw.whatsappTemplate.trim().length > 0
+        ? raw.whatsappTemplate.trim().slice(0, 1400)
+        : defaults.whatsappTemplate,
+  };
+}
+
 export function createDefaultConfig(): AppConfig {
   const now = new Date().toISOString();
   return {
@@ -40,20 +168,20 @@ export function createDefaultConfig(): AppConfig {
     manualPauseSeconds: 30,
     officeInfo: {
       officeName: 'مكتب النائب علا الناشي',
-      address: 'الناصرية — حي الشموخ، مقابل مجمع تينا السكني',
-      workingHours: 'من الساعة 8:00 صباحاً حتى الساعة 12:00 ظهراً',
+      address: 'الناصرية – حي الشموخ، مقابل مجمع تينا السكني',
+      workingHours: 'يومياً من الساعة 8:00 صباحاً وحتى الساعة 12:00 ظهراً',
       mpPresenceStatus: 'absent',
       mpPresenceNote:
-        'الست النائب علا الناشي غير متواجدة في المكتب حالياً، والمكتب مفتوح لاستقبال معاملات واستفسارات المواطنين خلال أوقات الدوام الرسمي.',
+        'الست النائب علا الناشي غير متواجدة في المكتب حالياً، والمكتب مفتوح لاستقبال معاملات واستفسارات المواطنين يومياً من الساعة 8:00 صباحاً وحتى الساعة 12:00 ظهراً.',
     },
     customInstructions:
-      'استقبل المراجعين بترحيب عراقي لائق ومحترم، ووضّح موقع المكتب وأوقات الدوام الرسمي عند السؤال. عند وجود طلبات للمراجع، التزم بعرض العدد الإجمالي والحقول المسموحة فقط دون ذكر أي تفاصيل إدارية داخلية أو أسماء معرفين أو ملاحظات.',
+      'الرد يكون بلسان مكتب النائب علا الناشي مباشرة بترحيب عراقي مهذب ورسمي ودافئ (ممنوع استخدام كلمة مساعد أو موظف أو بوت). لا تُعرض أي بيانات معاملة إلا بطلب صريح ومطابقة الاسم الثلاثي الكامل بنسبة 100% مع إخفاء جميع الحقول الإدارية الداخلية. ملف الرعاية الاجتماعية غير مربوط حالياً في النظام.',
     directives: [
       {
         id: 'dir-presence-default',
         title: 'تواجد الست النائب علا الناشي',
         content:
-          'إذا سأل المواطن عن إمكانية مقابلة الست النائب اليوم، اعتمد بدقة على حالة التواجد المحددة في الإعدادات (غير متواجدة حالياً ما لم يتم تحديثها) ولا تعطِ موعداً شخصياً مؤكداً بدون توجيه من الإدارة.',
+          'لا تذكر حالة تواجد الست النائب علا الناشي إلا إذا سأل المواطن عنها صراحةً، وعندها اعتمد على حالة التواجد المحددة في الإعدادات ولا تعطِ موعداً شخصياً مؤكداً بدون توجيه مباشر من المكتب.',
         enabled: true,
         updatedAt: now,
       },
@@ -61,7 +189,15 @@ export function createDefaultConfig(): AppConfig {
         id: 'dir-hours-default',
         title: 'الدوام والعنوان الرسمي',
         content:
-          'مراجعة المكتب تكون في الناصرية — حي الشموخ مقابل مجمع تينا السكني، من الساعة 8 صباحاً لغاية 12 ظهراً.',
+          'مراجعة مقر مكتب النائب علا الناشي تكون في: الناصرية – حي الشموخ، مقابل مجمع تينا السكني، يومياً من الساعة 8:00 صباحاً وحتى الساعة 12:00 ظهراً.',
+        enabled: true,
+        updatedAt: now,
+      },
+      {
+        id: 'dir-welfare-default',
+        title: 'ملف الرعاية الاجتماعية',
+        content:
+          'بيانات الرعاية الاجتماعية غير مسجلة وغير مربوطة في النظام حالياً. عند السؤال عنها أو عن مستمسكاتها، يتم توضيح ذلك بلطف مع ذكر المستمسكات المطلوبة وتوجيه المواطن لمراجعة مقر المكتب.',
         enabled: true,
         updatedAt: now,
       },
@@ -74,6 +210,7 @@ export function createDefaultConfig(): AppConfig {
       organizationSheet: 'قسم_التنظيم_والجماهير',
       extraSheets: [],
     },
+    cardSettings: createDefaultCardSettings(),
     updatedAt: now,
   };
 }
@@ -191,6 +328,7 @@ function mergeWithDefaults(raw: Partial<PersistedServerState> | null): Persisted
         rawSheets?.organizationSheet?.trim() || defaults.googleSheets.organizationSheet,
       extraSheets: sanitizeExtraSheets(rawSheets?.extraSheets),
     },
+    cardSettings: sanitizeCardSettings(rawConfig?.cardSettings),
     updatedAt: typeof rawConfig?.updatedAt === 'string' ? rawConfig.updatedAt : defaults.updatedAt,
   };
 
@@ -291,6 +429,13 @@ export function updateConfig(patch: Partial<AppConfig>): AppConfig {
       ...(patch.googleSheets ?? {}),
       extraSheets: patch.googleSheets?.extraSheets ?? state.config.googleSheets.extraSheets,
     },
+    cardSettings: patch.cardSettings
+      ? {
+          ...state.config.cardSettings,
+          ...patch.cardSettings,
+          fields: patch.cardSettings.fields ?? state.config.cardSettings.fields,
+        }
+      : state.config.cardSettings,
     directives: patch.directives ?? state.config.directives,
     updatedAt: new Date().toISOString(),
   };

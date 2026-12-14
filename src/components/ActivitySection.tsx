@@ -20,6 +20,8 @@ function getOutcomeLabel(outcome: ActivityLogEntry['outcome']): {
       return { label: 'تدخل يدوي (30 ثانية)', toneClass: 'text-amber-700' };
     case 'bot_disabled':
       return { label: 'البوت متوقف', toneClass: 'text-slate-600' };
+    case 'ignored_first_greeting':
+      return { label: 'بانتظار الرسالة الثانية', toneClass: 'text-slate-500' };
     case 'error':
       return { label: 'خطأ في المعالجة', toneClass: 'text-red-700' };
   }

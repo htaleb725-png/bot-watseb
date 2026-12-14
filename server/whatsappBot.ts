@@ -15,6 +15,7 @@ import {
   generateReceptionistReply,
   generateVoiceReceptionistReply,
   isGeminiConfigured,
+  isGreetingOnlyMessage,
 } from './geminiReceptionist.ts';
 import { isGmailConfigured } from './gmailMailer.ts';
 import { extractSpreadsheetId, getSheetsIndexStatus } from './googleSheetsLookup.ts';
@@ -176,6 +177,9 @@ class WhatsAppBotManager {
 
   // Deduplicate incoming message IDs
   private processedMessageIds = new Map<string, number>();
+
+  // Track private chats already seen in this session (Rule 3: ignore greeting-only 1st message from new numbers)
+  private seenPrivateChats = new Set<string>();
 
   // --- High-Concurrency FIFO Message Queue + Worker Pool + Anti-Ban Pacer ---
   private messageQueue: QueuedIncomingMessage[] = [];
@@ -478,6 +482,7 @@ class WhatsAppBotManager {
     }
 
     this.clearAuthFolder();
+    this.seenPrivateChats.clear();
     this.qrDataUrl = null;
     this.connectedPhone = null;
     this.connectedName = null;
@@ -659,6 +664,25 @@ class WhatsAppBotManager {
       }
     }
 
+    // Rule 3: New contacts who send ONLY a greeting on their first message -> stay silent & wait for 2nd message
+    const isFirstContact = !this.seenPrivateChats.has(jid);
+    if (isFirstContact) {
+      this.seenPrivateChats.add(jid);
+      if (!isVoiceOnly && isGreetingOnlyMessage(text)) {
+        this.pushLog({
+          maskedPhone: masked,
+          senderName,
+          citizenMessage: displayIncomingText.slice(0, 220),
+          botReply: '',
+          recordsFound: 0,
+          isVoiceMessage: false,
+          outcome: 'ignored_first_greeting',
+          note: 'رقم جديد أرسل تحية فقط في الرسالة الأولى — بانتظار الرسالة الثانية.',
+        });
+        return;
+      }
+    }
+
     const oversizedVoice = Boolean(
       isVoiceOnly && audioMeta?.fileLength && audioMeta.fileLength > MAX_AUDIO_FILE_BYTES
     );
@@ -773,7 +797,7 @@ class WhatsAppBotManager {
 
       if (job.isVoiceMessage) {
         if (job.oversizedVoice) {
-          replyText = `حياك الله أخي الكريم، حجم الرسالة الصوتية كبير جداً ولا يمكن تشغيلها حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي (أو الرقم التعريفي ONA) كتابةً أو أرسل بصمة قصيرة حتى نخدمك فوراً.`;
+          replyText = `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي.\nحجم الرسالة الصوتية كبير جداً ولا يمكن تشغيلها حالياً، تفضل اكتب سؤالك كتابةً أو أرسل بصمة قصيرة وبالخدمة إن شاء الله.`;
           responseMode = 'fallback';
         } else if (job.rawWaMessage && this.socket) {
           const downloaded = await downloadMediaMessage(
@@ -787,16 +811,15 @@ class WhatsAppBotManager {
           );
 
           if (!Buffer.isBuffer(downloaded) || downloaded.length === 0) {
-            replyText = `حياك الله أخي الكريم، تعذر تحميل الرسالة الصوتية حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي (أو الرقم التعريفي ONA) كتابةً حتى أجاوبك فوراً وبالخدمة إن شاء الله.`;
+            replyText = `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي.\nتعذر تحميل الرسالة الصوتية حالياً، تفضل اكتب سؤالك كتابةً وبالخدمة إن شاء الله.`;
             responseMode = 'fallback';
           } else if (downloaded.length > MAX_AUDIO_FILE_BYTES) {
-            replyText = `حياك الله أخي الكريم، حجم الرسالة الصوتية كبير جداً ولا يمكن تشغيلها حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي كتابةً أو أرسل بصمة قصيرة حتى نخدمك فوراً.`;
+            replyText = `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي.\nحجم الرسالة الصوتية كبير جداً ولا يمكن تشغيلها حالياً، تفضل اكتب سؤالك كتابةً أو أرسل بصمة قصيرة وبالخدمة إن شاء الله.`;
             responseMode = 'fallback';
           } else {
             const voiceResult = await generateVoiceReceptionistReply({
               chatId: job.jid,
               senderPhone: job.phone,
-              senderPushName: job.pushName,
               audioBase64: downloaded.toString('base64'),
               mimeType: job.voiceMimeType || 'audio/ogg',
               durationSeconds: job.voiceDurationSec,
@@ -810,14 +833,13 @@ class WhatsAppBotManager {
             }
           }
         } else {
-          replyText = `حياك الله أخي الكريم، تعذر سماع الرسالة الصوتية حالياً.\nتفضل اكتب سؤالك أو اسمك الرباعي كتابةً حتى نخدمك فوراً.`;
+          replyText = `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي.\nتعذر سماع الرسالة الصوتية حالياً، تفضل اكتب سؤالك كتابةً وبالخدمة إن شاء الله.`;
           responseMode = 'fallback';
         }
       } else {
         const result = await generateReceptionistReply({
           chatId: job.jid,
           senderPhone: job.phone,
-          senderPushName: job.pushName,
           messageText: job.text,
           useMemory: true,
         });

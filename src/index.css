@@ -26,3 +26,21 @@
     scroll-behavior: auto !important;
   }
 }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .digital-card-sheet {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

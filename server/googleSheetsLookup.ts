@@ -10,7 +10,8 @@ import type {
 } from './types.ts';
 
 const DEFAULT_SPREADSHEET_ID_REGEX = /^[a-zA-Z0-9_-]{15,80}$/;
-const BACKGROUND_SYNC_INTERVAL_MS = 3 * 60 * 1000; // Auto-refresh RAM index every 3 minutes
+const BACKGROUND_SYNC_INTERVAL_MS = 60 * 1000; // Smart 1-minute RAM cache refresh for instant replies
+const RAM_CACHE_TTL_MS = 60 * 1000;
 const FETCH_TIMEOUT_MS = 12 * 1000;
 const MAX_CSV_BYTES = 8 * 1024 * 1024; // 8 MB safety cap
 
@@ -503,9 +504,15 @@ async function buildRamIndexForConfig(cfg: GoogleSheetsConfig): Promise<RamSheet
   const sheetsChecked: string[] = [];
   const sheetRowCounts: Record<string, number> = {};
 
-  const enabledExtraSheets = (cfg.extraSheets ?? []).filter(
-    (s) => s.enabled && s.sheetName.trim().length > 0
-  );
+  // Social welfare (الرعاية الاجتماعية) is strictly NOT linked in this system
+  const enabledExtraSheets = (cfg.extraSheets ?? []).filter((s) => {
+    if (!s.enabled || s.sheetName.trim().length === 0) return false;
+    const normSheet = normalizeArabicText(`${s.sheetName} ${s.sectionLabel ?? ''}`);
+    if (normSheet.includes('رعايه') || normSheet.includes('حمايه اجتماعيه')) {
+      return false;
+    }
+    return true;
+  });
 
   const safeFetch = async (name: string): Promise<ParsedSheetTable | null> => {
     const trimmed = name.trim();
@@ -864,15 +871,15 @@ export function clearSheetsCache(): void {
 }
 
 /**
- * Strict sequential Arabic name matching (zero random/partial/unordered leakage):
- * - 4+ word query: requires exact sequential match on ALL 4+ tokens (first + second + third + fourth...).
- *   Never matches a different person whose 4th name differs or is missing.
- * - 3 word query: requires exact sequential match on indices 0, 1, 2 (first + second + third).
- * - 2 word query (explicit cue only): requires exact sequential match on indices 0, 1.
- * - Single-word or empty queries: strictly rejected.
+ * Strict 100% Exact Triple/Full Arabic Name Matching (after Arabic normalization):
+ * - Strictly REJECTS 1-word or 2-word (incomplete/ثنائي) names -> never searches or leaks data.
+ * - 3-word (الاسم الثلاثي الكامل): requires 100% exact match on all 3 normalized tokens in exact order
+ *   (full equality for 3-word rows, or exact 1st+2nd+3rd match on 4-word rows with ambiguity protection).
+ * - 4+ word query: requires 100% exact sequential match on ALL query tokens in exact order.
+ * - Zero fuzzy, partial, or approximate matching.
  */
 function matchesSequentialName(row: IndexedIdentityRow, queryTokens: string[]): boolean {
-  if (queryTokens.length < 2 || row.nameTokens.length < queryTokens.length) {
+  if (queryTokens.length < 3 || row.nameTokens.length < queryTokens.length) {
     return false;
   }
 
@@ -1145,7 +1152,8 @@ function searchRamIndexSync(
 
   const queryTokens = params.nameQuery ? splitCanonicalNameTokens(params.nameQuery) : [];
 
-  if (targetIds.size === 0 && targetPhones.size === 0 && queryTokens.length < 2) {
+  // Strict privacy guard: require Citizen ID, exact phone, or full triple name (3+ tokens)
+  if (targetIds.size === 0 && targetPhones.size === 0 && queryTokens.length < 3) {
     return emptyBundle();
   }
 
@@ -1164,9 +1172,9 @@ function searchRamIndexSync(
   }
 
   // =========================================================================
-  // PRIORITY 2: STRICT SEQUENTIAL NAME MATCH (3-WORD / 4+ WORD) + DISAMBIGUATION
+  // PRIORITY 2: STRICT 100% EXACT TRIPLE/FULL NAME MATCH (3+ WORDS ONLY)
   // =========================================================================
-  if (queryTokens.length >= 2) {
+  if (queryTokens.length >= 3) {
     const matchedRows: IndexedIdentityRow[] = [];
     let directoryLabel: string | undefined;
 
@@ -1372,6 +1380,12 @@ export async function lookupCitizenInGoogleSheets(params: {
     index = await syncSheetsIndexNow(params.configOverride);
   } else if (!index || index.configSignature !== getConfigSignature(cfg)) {
     index = await syncSheetsIndexNow();
+  } else {
+    // Smart 1-minute stale-while-revalidate: serve instantly from RAM (0ms) and refresh silently in background if > 60s old
+    const syncedAtMs = Date.parse(index.syncedAt);
+    if (!Number.isFinite(syncedAtMs) || Date.now() - syncedAtMs >= RAM_CACHE_TTL_MS) {
+      void syncSheetsIndexNow();
+    }
   }
 
   if (!index) {
@@ -1404,14 +1418,15 @@ export function formatAllowedCitizenReport(bundle: CitizenLookupBundle): string 
 
   if (bundle.ambiguousMatch) {
     const queryLabel = bundle.ambiguousQueryName ? ` (${bundle.ambiguousQueryName})` : '';
-    return `حياك الله أخي الكريم، يوجد أكثر من سجل بنفس الاسم الثلاثي${queryLabel}، يرجى إرسال الاسم الرباعي الكامل أو رقم الهاتف المسجل في الطلب (أو الرقم التعريفي ONA) لتأكيد السجل الخاص بك وعرض تفاصيل معاملاتك بدقة.`;
+    return `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي.\nيوجد أكثر من سجل مطابق للاسم الثلاثي${queryLabel}، وحفاظاً على خصوصية بيانات المراجعين يرجى تزويدنا بالاسم الرباعي الكامل أو رقم الهاتف المسجل في الطلب (أو الرقم التعريفي ONA) لتأكيد السجل الخاص بك بدقة.`;
   }
 
   if (bundle.totalRequests > 0) {
     const nameDisplay = bundle.citizenName || 'الكريم';
     const requestWord = bundle.totalRequests === 1 ? 'طلب مسجل' : 'طلبات مسجلة';
     const lines: string[] = [
-      `حياك الله أخي/أختي ${nameDisplay}، لديك (${bundle.totalRequests}) ${requestWord} لدينا:`,
+      `أهلاً وسهلاً بك أخي/أختي ${nameDisplay}، وياك مكتب النائب علا الناشي.`,
+      `لديك (${bundle.totalRequests}) ${requestWord} لدينا بالتفاصيل التالية:`,
     ];
 
     let index = 1;
@@ -1455,11 +1470,13 @@ export function formatAllowedCitizenReport(bundle: CitizenLookupBundle): string 
       index += 1;
     }
 
+    lines.push('');
+    lines.push('بالخدمة دائماً، وأهلاً وسهلاً بك في مكتب النائب علا الناشي.');
     return lines.join('\n');
   }
 
   if (bundle.registeredInInquiriesOnly && bundle.citizenName) {
-    return `حياك الله أخي/أختي ${bundle.citizenName}، اسمك مسجل لدينا في ${bundle.registeredSourceLabel || 'قسم الاستعلامات والمراجعين'}، ولا يوجد حالياً طلب مسجل في قسم الإدارة والمعاملات أو قسم مقابلات النائب.`;
+    return `أهلاً وسهلاً بك أخي/أختي ${bundle.citizenName}، وياك مكتب النائب علا الناشي.\nاسمك مسجل لدينا في ${bundle.registeredSourceLabel || 'قسم الاستعلامات والمراجعين'}، ولا يوجد حالياً طلب مسجل في قسم الإدارة والمعاملات أو قسم مقابلات النائب.`;
   }
 
   return '';

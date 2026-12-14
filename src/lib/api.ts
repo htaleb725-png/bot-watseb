@@ -4,6 +4,7 @@ import type {
   AuthStateResponse,
   BotRuntimeStatus,
   DashboardPayload,
+  DigitalInquiryCard,
   GoogleSheetsConfig,
   SecuritySettingsResponse,
   SheetsIndexStatus,
@@ -258,4 +259,8 @@ export function simulateBotReply(
     token,
     body: payload,
   });
+}
+
+export function fetchDigitalCard(cardId: string): Promise<{ card: DigitalInquiryCard }> {
+  return apiRequest<{ card: DigitalInquiryCard }>(`/api/cards/${encodeURIComponent(cardId)}`);
 }

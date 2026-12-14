@@ -41,6 +41,36 @@ export interface OfficeInfoConfig {
   mpPresenceNote: string;
 }
 
+export type DigitalCardTheme = 'classic' | 'modern' | 'compact';
+
+export type DigitalCardFieldKey =
+  | 'citizenName'
+  | 'requestType'
+  | 'ministry'
+  | 'referenceNumber'
+  | 'status'
+  | 'receiptStatus'
+  | 'publicNote';
+
+export interface DigitalCardFieldConfig {
+  key: DigitalCardFieldKey;
+  label: string;
+  visible: boolean;
+}
+
+export interface DigitalCardSettings {
+  theme: DigitalCardTheme;
+  primaryColor: string;
+  secondaryColor: string;
+  headerTitle: string;
+  headerSubtitle: string;
+  closingMessage: string;
+  publicNoteText: string;
+  showOfficeFooter: boolean;
+  fields: DigitalCardFieldConfig[];
+  whatsappTemplate: string;
+}
+
 export interface AppConfig {
   botEnabled: boolean;
   liveTestMode: boolean;
@@ -50,6 +80,7 @@ export interface AppConfig {
   customInstructions: string;
   directives: TrainingDirective[];
   googleSheets: GoogleSheetsConfig;
+  cardSettings: DigitalCardSettings;
   updatedAt: string;
 }
 
@@ -90,7 +121,7 @@ export interface ActivityLogEntry {
   responseMode?: 'instant_ram' | 'gemini_fast' | 'fallback';
   isVoiceMessage?: boolean;
   voiceDurationSec?: number;
-  outcome: 'replied' | 'paused_manual_staff' | 'bot_disabled' | 'error';
+  outcome: 'replied' | 'paused_manual_staff' | 'bot_disabled' | 'ignored_first_greeting' | 'error';
   note?: string;
 }
 
@@ -174,4 +205,38 @@ export interface CitizenLookupBundle {
   sheetsChecked: string[];
   warnings: string[];
   error?: string;
+}
+
+export interface DigitalCardItem {
+  kind: 'transaction' | 'interview' | 'extra';
+  categoryLabel: string;
+  title: string;
+  ministryOrPlace?: string;
+  referenceNumber?: string;
+  referenceDate?: string;
+  status: string;
+  secondaryStatus?: string;
+  publicDetails: Array<{ label: string; value: string }>;
+}
+
+export interface DigitalInquiryCard {
+  id: string;
+  issuedAt: string;
+  expiresAt: string;
+  officeName: string;
+  officeAddress: string;
+  officeHours: string;
+  citizenName: string;
+  citizenReferenceId?: string;
+  totalRequests: number;
+  items: DigitalCardItem[];
+  closingMessage: string;
+  theme?: DigitalCardTheme;
+  primaryColor?: string;
+  secondaryColor?: string;
+  headerTitle?: string;
+  headerSubtitle?: string;
+  showCitizenName?: boolean;
+  citizenNameLabel?: string;
+  showOfficeFooter?: boolean;
 }

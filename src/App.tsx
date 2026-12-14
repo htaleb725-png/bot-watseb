@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   FileSpreadsheet,
+  LayoutTemplate,
   LogOut,
   Mail,
   Menu,
@@ -12,6 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { ActivitySection } from './components/ActivitySection';
+import { CardSettingsSection } from './components/CardSettingsSection';
+import { DigitalCardPage } from './components/DigitalCardPage';
 import { GoogleSheetsSection } from './components/GoogleSheetsSection';
 import { LoginGate } from './components/LoginGate';
 import { SecuritySection } from './components/SecuritySection';
@@ -42,17 +45,31 @@ import type {
   GoogleSheetsConfig,
 } from './types';
 
-type NavTab = 'whatsapp' | 'training' | 'sheets' | 'activity' | 'security';
+type NavTab = 'whatsapp' | 'training' | 'card' | 'sheets' | 'activity' | 'security';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Smartphone }> = [
   { id: 'whatsapp', label: 'الربط والتشغيل', icon: Smartphone },
   { id: 'training', label: 'التدريب والأوامر', icon: MessageSquareText },
+  { id: 'card', label: 'إعدادات شكل البطاقة', icon: LayoutTemplate },
   { id: 'sheets', label: 'ملف Google Sheets', icon: FileSpreadsheet },
   { id: 'activity', label: 'سجل الاستعلامات', icon: Activity },
   { id: 'security', label: 'الأمان وبريد Gmail', icon: Mail },
 ];
 
+const DIGITAL_CARD_ROUTE_REGEX = /^\/card\/([A-Za-z0-9_-]{12,32})\/?$/;
+
 export default function App() {
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+  const cardMatch = pathname.match(DIGITAL_CARD_ROUTE_REGEX);
+
+  if (cardMatch && cardMatch[1]) {
+    return <DigitalCardPage cardId={cardMatch[1]} />;
+  }
+
+  return <AdminDashboardApp />;
+}
+
+function AdminDashboardApp() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authState, setAuthState] = useState<AuthStateResponse>({
     needsSetup: false,
@@ -535,6 +552,13 @@ export default function App() {
                   config={config}
                   onSaveConfig={handleSaveConfig}
                   onSimulate={(payload) => simulateBotReply(token, payload)}
+                />
+              )}
+
+              {activeTab === 'card' && (
+                <CardSettingsSection
+                  config={config}
+                  onSaveCardSettings={(cardSettings) => handleSaveConfig({ cardSettings })}
                 />
               )}
 
