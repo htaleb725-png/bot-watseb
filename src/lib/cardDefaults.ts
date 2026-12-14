@@ -17,8 +17,8 @@ export const DEFAULT_CARD_FIELDS: DigitalCardFieldConfig[] = [
 ];
 
 export const DEFAULT_WHATSAPP_CARD_TEMPLATE = [
-  'أهلاً وسهلاً بك أخي/أختي {name}، وياك مكتب النائب علا الناشي.',
-  'تم التحقق من طلبك المسجّل لدينا، مرفقة لك صورة البطاقة الرقمية الرسمية وبالتفاصيل التالية:',
+  'أهلاً وسهلاً بك أخي/أختي {name}، وياك مكتب النائب علا الناشي في الناصرية.',
+  'تم التحقق من طلبك المسجّل لدينا، ومرفقة لك صورة البطاقة الرقمية الرسمية بالتفاصيل التالية:',
   '',
   '{details}',
   '',
@@ -30,12 +30,12 @@ export function createDefaultCardSettings(): DigitalCardSettings {
     theme: 'classic',
     primaryColor: '#064e3b',
     secondaryColor: '#b45309',
-    headerTitle: 'مكتب النائب علا الناشي',
-    headerSubtitle: 'مكتب النائب علا الناشي – متابعة طلبات المواطنين',
+    headerTitle: 'مكتب النائب علا الناشي في الناصرية',
+    headerSubtitle: 'مكتب النائب علا الناشي في الناصرية – متابعة طلبات المواطنين',
     closingMessage:
-      'نؤكد لكم حرص مكتب النائب علا الناشي على متابعة معاملتكم بكل اهتمام وأمانة، ونسعد دائماً بخدمتكم واستقبالكم في مقر المكتب.',
+      'نؤكد لكم حرص مكتب النائب علا الناشي في الناصرية على متابعة معاملتكم بكل اهتمام وأمانة، ونسعد دائماً بخدمتكم واستقبالكم في مقر المكتب.',
     publicNoteText:
-      'لأي استفسار إضافي بخصوص معاملتك، يسعدنا تواصلك معنا أو مراجعة مقر المكتب خلال أوقات الدوام الرسمي.',
+      'لأي استفسار إضافي بخصوص معاملتك، يسعدنا تواصلك معنا أو مراجعة مقر مكتب الناصرية خلال أوقات الدوام الرسمي.',
     showOfficeFooter: true,
     fields: DEFAULT_CARD_FIELDS.map((f) => ({ ...f })),
     whatsappTemplate: DEFAULT_WHATSAPP_CARD_TEMPLATE,
@@ -181,7 +181,7 @@ export function buildPreviewCardFromSettings(
     id: 'preview-sample-card',
     issuedAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-    officeName: officeInfo.officeName || 'مكتب النائب علا الناشي',
+    officeName: officeInfo.officeName || 'مكتب النائب علا الناشي في الناصرية',
     officeAddress:
       officeInfo.address || 'الناصرية – حي الشموخ، مقابل مجمع تينا السكني',
     officeHours:
@@ -207,9 +207,10 @@ export function buildPreviewCardFromSettings(
     theme: settings.theme,
     primaryColor: sanitizeHexColor(settings.primaryColor, '#064e3b'),
     secondaryColor: sanitizeHexColor(settings.secondaryColor, '#b45309'),
-    headerTitle: settings.headerTitle.trim() || officeInfo.officeName || 'مكتب النائب علا الناشي',
+    headerTitle:
+      settings.headerTitle.trim() || officeInfo.officeName || 'مكتب النائب علا الناشي في الناصرية',
     headerSubtitle:
-      settings.headerSubtitle.trim() || 'مكتب النائب علا الناشي – متابعة طلبات المواطنين',
+      settings.headerSubtitle.trim() || 'مكتب النائب علا الناشي في الناصرية – متابعة طلبات المواطنين',
     showCitizenName,
     citizenNameLabel,
     showOfficeFooter: settings.showOfficeFooter,

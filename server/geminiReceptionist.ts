@@ -32,6 +32,9 @@ interface ConversationMemory {
 interface StructuredGeminiOutput {
   wantsRecordLookup: boolean;
   isSocialWelfareQuestion: boolean;
+  isOtherOfficeQuestion: boolean;
+  otherOfficeName: string;
+  isUnclearAudio: boolean;
   extractedName: string;
   extractedCitizenId: string;
   extractedPhone: string;
@@ -149,7 +152,11 @@ function getOfficeHours(config: AppConfig): string {
 }
 
 function getOfficeName(config: AppConfig): string {
-  return config.officeInfo.officeName?.trim() || 'مكتب النائب علا الناشي';
+  const configured = config.officeInfo.officeName?.trim();
+  if (!configured || configured === 'مكتب النائب علا الناشي') {
+    return 'مكتب النائب علا الناشي في الناصرية';
+  }
+  return configured;
 }
 
 function getPresenceDescription(status: MpPresenceStatus): string {
@@ -300,6 +307,124 @@ export function isSocialWelfareInquiry(rawText: string): boolean {
 }
 
 /**
+ * Detects whether the citizen states their transaction/request belongs to Suq Al-Shuyukh
+ * or another office outside Nasiriyah.
+ * Rule: NEVER search Nasiriyah Google Sheets for requests belonging to other offices;
+ * politely redirect them to the office where they submitted their request.
+ */
+export function detectOtherOfficeInquiry(rawText: string): {
+  isOtherOffice: boolean;
+  officeLabel?: string;
+} {
+  const norm = normalizeArabicText(rawText);
+  if (!norm) return { isOtherOffice: false };
+
+  const SPECIFIC_OFFICES: Array<{ patterns: string[]; label: string }> = [
+    {
+      patterns: ['سوق الشيوخ', 'مكتب السوق', 'مكتب سوق', 'بسوق الشيوخ'],
+      label: 'مكتب سوق الشيوخ',
+    },
+    {
+      patterns: ['مكتب الشطره', 'بالشطره', 'في الشطره', 'طلب الشطره', 'معاملتي بالشطره', 'الشطره'],
+      label: 'مكتب الشطرة',
+    },
+    {
+      patterns: ['مكتب الرفاعي', 'بالرفاعي', 'في الرفاعي', 'الرفاعي'],
+      label: 'مكتب الرفاعي',
+    },
+    {
+      patterns: ['مكتب الغراف', 'بالغراف', 'في الغراف', 'الغراف'],
+      label: 'مكتب الغراف',
+    },
+    {
+      patterns: ['مكتب الجبايش', 'بالجبايش', 'في الجبايش', 'الجبايش', 'الچبايش', 'بالچبايش'],
+      label: 'مكتب الجبايش',
+    },
+    {
+      patterns: ['مكتب الاصلاح', 'بالاصلاح', 'قضاء الاصلاح'],
+      label: 'مكتب الإصلاح',
+    },
+    {
+      patterns: ['مكتب الفهود', 'بالفهود', 'في الفهود', 'قضاء الفهود'],
+      label: 'مكتب الفهود',
+    },
+    {
+      patterns: ['مكتب البطحاء', 'بالبطحاء', 'البطحاء', 'بالبطحه'],
+      label: 'مكتب البطحاء',
+    },
+    {
+      patterns: ['قلعه سكر', 'مكتب قلعه سكر'],
+      label: 'مكتب قلعة سكر',
+    },
+    {
+      patterns: ['سيد دخيل', 'مكتب سيد دخيل'],
+      label: 'مكتب سيد دخيل',
+    },
+    {
+      patterns: ['مكتب النصر', 'قضاء النصر', 'بالنصر'],
+      label: 'مكتب النصر',
+    },
+    {
+      patterns: ['مكتب الدوايه', 'بالدوايه', 'قضاء الدوايه'],
+      label: 'مكتب الدواية',
+    },
+    {
+      patterns: ['مكتب الفضيليه', 'بالفضيليه'],
+      label: 'مكتب الفضيلية',
+    },
+  ];
+
+  // Check if citizen explicitly mentions Suq Al-Shuyukh (always treat as other office)
+  if (
+    norm.includes('سوق الشيوخ') ||
+    norm.includes('مكتب السوق') ||
+    norm.includes('مكتب سوق')
+  ) {
+    return { isOtherOffice: true, officeLabel: 'مكتب سوق الشيوخ' };
+  }
+
+  // Check generic mentions of another office outside Nasiriyah
+  const GENERIC_OTHER_OFFICE_PATTERNS = [
+    'مكتب ثاني',
+    'مكتب اخر',
+    'مكتب آخر',
+    'غير مكتب',
+    'بغير مكتب',
+    'في غير مكتب',
+    'مو بمكتب الناصريه',
+    'ليس بمكتب الناصريه',
+    'غير مكتب الناصريه',
+    'بقيه المكاتب',
+    'المكاتب الاخرى',
+  ];
+  if (GENERIC_OTHER_OFFICE_PATTERNS.some((p) => norm.includes(p))) {
+    return { isOtherOffice: true, officeLabel: 'المكتب الذي قدّمت فيه طلبك' };
+  }
+
+  // For other districts, require an office/request context so casual hometown mentions don't falsely trigger
+  const hasRequestOrOfficeContext =
+    norm.includes('مكتب') ||
+    norm.includes('معامل') ||
+    norm.includes('طلب') ||
+    norm.includes('قدمت') ||
+    norm.includes('مقدم') ||
+    norm.includes('مراجعه') ||
+    norm.includes('استفسار') ||
+    norm.includes('استعلام') ||
+    norm.includes('سجل');
+
+  if (hasRequestOrOfficeContext) {
+    for (const entry of SPECIFIC_OFFICES) {
+      if (entry.patterns.some((p) => norm.includes(p))) {
+        return { isOtherOffice: true, officeLabel: entry.label };
+      }
+    }
+  }
+
+  return { isOtherOffice: false };
+}
+
+/**
  * Rule 1: Detects EXPLICIT intent to inquire/search about a transaction or interview.
  * A casual name, PushName, or general chat MUST NEVER trigger a transaction search.
  */
@@ -307,8 +432,8 @@ export function hasExplicitTransactionRequest(rawText: string): boolean {
   const norm = normalizeArabicText(rawText);
   if (!norm) return false;
 
-  // Social welfare is never searched in Google Sheets
-  if (isSocialWelfareInquiry(rawText)) {
+  // Social welfare and other offices are NEVER searched in Nasiriyah Google Sheets
+  if (isSocialWelfareInquiry(rawText) || detectOtherOfficeInquiry(rawText).isOtherOffice) {
     return false;
   }
 
@@ -517,18 +642,19 @@ function isPureNameReplyCandidate(rawMessage: string): string {
 }
 
 /**
- * Strictly enforces Rule 4: removes any accidental "مساعد" / "موظف" / "بوت" / AI references
- * so every single outgoing message speaks directly on behalf of "مكتب النائب علا الناشي".
+ * Strictly enforces office identity & Arabic spelling hygiene:
+ * Removes any accidental "مساعد" / "موظف" / "بوت" / AI references and fixes common typos
+ * so every outgoing reply speaks cleanly on behalf of "مكتب النائب علا الناشي في الناصرية".
  */
 function enforceOfficePersonaSanitizer(text: string, config: AppConfig): string {
   const officeName = getOfficeName(config);
   return text
     .replace(/\*\*(.*?)\*\*/g, '$1')
     .replace(/^#{1,4}\s+/gm, '')
-    .replace(/وياك\s+مساعد\s+مكتب\s+النائب\s+علا\s+الناشي/g, `وياك ${officeName}`)
-    .replace(/أنا\s+مساعد\s+مكتب\s+النائب\s+علا\s+الناشي/g, `وياك ${officeName}`)
-    .replace(/انا\s+مساعد\s+مكتب\s+النائب\s+علا\s+الناشي/g, `وياك ${officeName}`)
-    .replace(/مساعد\s+مكتب\s+النائب\s+علا\s+الناشي/g, officeName)
+    .replace(/وياك\s+مساعد\s+مكتب\s+النائب\s+علا\s+الناشي(?:\s+في\s+الناصرية)?/g, `وياك ${officeName}`)
+    .replace(/أنا\s+مساعد\s+مكتب\s+النائب\s+علا\s+الناشي(?:\s+في\s+الناصرية)?/g, `وياك ${officeName}`)
+    .replace(/انا\s+مساعد\s+مكتب\s+النائب\s+علا\s+الناشي(?:\s+في\s+الناصرية)?/g, `وياك ${officeName}`)
+    .replace(/مساعد\s+مكتب\s+النائب\s+علا\s+الناشي(?:\s+في\s+الناصرية)?/g, officeName)
     .replace(/مساعد\s+النائب\s+علا\s+الناشي/g, officeName)
     .replace(/مساعد\s+النائب/g, officeName)
     .replace(/مساعد\s+المكتب/g, officeName)
@@ -536,36 +662,77 @@ function enforceOfficePersonaSanitizer(text: string, config: AppConfig): string 
     .replace(/انا\s+المساعد/g, `وياك ${officeName}`)
     .replace(/أنا\s+موظف\s+استعلامات/g, `وياك ${officeName}`)
     .replace(/انا\s+موظف\s+استعلامات/g, `وياك ${officeName}`)
+    .replace(/أنا\s+موظف\s+في\s+مكتب/g, 'وياك مكتب')
+    .replace(/انا\s+موظف\s+في\s+مكتب/g, 'وياك مكتب')
     .replace(/أنا\s+موظف/g, `وياك ${officeName}`)
     .replace(/انا\s+موظف/g, `وياك ${officeName}`)
     .replace(/موظف\s+استعلامات/g, officeName)
+    .replace(/موضف/g, 'موظف')
+    .replace(/تضهر/g, 'تظهر')
+    .replace(/يضهر/g, 'يظهر')
+    .replace(/انشاء\s+الله/g, 'إن شاء الله')
+    .replace(/إنشاء\s+الله/g, 'إن شاء الله')
+    .replace(/انشالله/g, 'إن شاء الله')
     .trim();
 }
 
-// --- Warm, Natural Iraqi Office Reply Templates ---
+// --- Warm, Natural, Typo-Free Iraqi Office Reply Templates ---
 
-function buildWelcomeReply(config: AppConfig): string {
-  return `يا هلا ومرحبا بك، وياك ${getOfficeName(config)}، تفضل بشنو نكدر نخدمك؟`;
+function buildWelcomeReply(config: AppConfig, rawMessage = ''): string {
+  const officeName = getOfficeName(config);
+  const norm = normalizeArabicText(rawMessage);
+  if (norm.includes('سلام') || norm.includes('السلام')) {
+    return `وعليكم السلام، وياك ${officeName}، تفضل شلون نكدر نخدمك؟`;
+  }
+  if (norm.includes('صباح')) {
+    return `صباح النور، أهلاً بك، وياك ${officeName}، تفضل شلون نكدر نخدمك؟`;
+  }
+  if (norm.includes('مساء')) {
+    return `مساء النور، أهلاً بك، وياك ${officeName}، تفضل شلون نكدر نخدمك؟`;
+  }
+  return `أهلاً بك، وياك ${officeName}، تفضل شلون نكدر نخدمك؟`;
+}
+
+function buildOtherOfficeRedirectReply(
+  officeLabel: string | undefined,
+  config: AppConfig
+): string {
+  const officeName = getOfficeName(config);
+  const targetOffice = officeLabel?.trim() || 'المكتب الذي قدّمت فيه طلبك';
+  const targetClause =
+    targetOffice === 'المكتب الذي قدّمت فيه طلبك'
+      ? 'في مكتب آخر خارج مكتب الناصرية'
+      : `في ${targetOffice}`;
+
+  return [
+    `أهلاً بك، وياك ${officeName}.`,
+    `بخصوص الطلبات والمعاملات المقدَّمة ${targetClause}، يُرجى مراجعة ${targetOffice} مباشرةً لمتابعة حالة طلبك بدقة، لأن السجلات المتوفرة لدينا هنا تخص مكتب الناصرية فقط.`,
+    ``,
+    `وإذا كان لديك أي استفسار عام أو متابعة ضمن اختصاص مكتب الناصرية، يسعدنا استقبالك في مقر المكتب:`,
+    `• العنوان: ${getOfficeAddress(config)}.`,
+    `• أوقات التواجد: ${getOfficeHours(config)}.`,
+  ].join('\n');
 }
 
 function buildAskTripleNameReply(config: AppConfig, gaveIncompleteName = false): string {
+  const officeName = getOfficeName(config);
   if (gaveIncompleteName) {
     return [
-      `يا هلا بك، وياك ${getOfficeName(config)}.`,
-      `الاسم اللي ذكرته ناقص شوية، وحتى نحفظ خصوصية المراجعين ونتأكد من طلبك بدقة بدون أي خلط، يا ريت تكتبلي اسمك الثلاثي الكامل مثل ما مسجل بالمكتب (مثلاً: أحمد علي حسين) وهسه أشوفلك معاملتك فوراً.`,
+      `أهلاً بك، وياك ${officeName}.`,
+      `الاسم المرسل غير مكتمل، وحفاظاً على خصوصية بيانات المراجعين ومنعاً لأي خلط بين الأسماء، يُرجى كتابة الاسم الثلاثي الكامل كما هو مسجّل في المكتب (مثال: أحمد علي حسين) حتى نتحقق لك من طلبك فوراً.`,
     ].join('\n');
   }
   return [
-    `يا هلا بك، وياك ${getOfficeName(config)}.`,
-    `تأمر أمر، حتى أشوفلك وين وصلت معاملتك بدقة، يا ريت تكتبلي اسمك الثلاثي الكامل مثل ما مسجل بالمكتب (مثلاً: أحمد علي حسين) وبخدمتك فوراً.`,
+    `أهلاً بك، وياك ${officeName}.`,
+    `تأمر أمر، حتى نتحقق لك من حالة معاملتك بدقة، يُرجى كتابة الاسم الثلاثي الكامل كما هو مسجّل في المكتب (مثال: أحمد علي حسين) وبخدمتك فوراً.`,
   ].join('\n');
 }
 
 function buildNotFoundTripleNameReply(queryDesc: string, config: AppConfig): string {
   return [
     `أهلاً بك، وياك ${getOfficeName(config)}.`,
-    `دورتلك بسجلات المكتب على الاسم الثلاثي (${queryDesc})، وبصراحة ما طلعلي حالياً طلب مطابق إله بنسبة تامة.`,
-    `يا ريت تتأكد من كتابة الاسم الثلاثي الكامل بالضبط مثل ما مسجل بالطلب، أو تنورنا بمراجعة مقر المكتب مباشرة حتى نتابعلك الموضوع:`,
+    `بحثنا لك في سجلات المكتب عن الاسم الثلاثي (${queryDesc})، ولم يظهر لنا حالياً طلب مطابق له بنسبة تامة.`,
+    `يُرجى التأكد من كتابة الاسم الثلاثي الكامل بالضبط كما هو مسجّل في الطلب، أو شرفنا بمراجعة مقر المكتب مباشرةً لمتابعة الموضوع:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -575,8 +742,8 @@ function buildPhoneNotFoundReply(phoneDisplay: string, config: AppConfig): strin
   const formattedPhone = phoneDisplay.startsWith('7') ? `0${phoneDisplay}` : phoneDisplay;
   return [
     `أهلاً بك، وياك ${getOfficeName(config)}.`,
-    `دورتلك على رقم الهاتف (${formattedPhone}) بس ما طلعلي طلب مسجل باسم هذا الرقم حالياً.`,
-    `تفضل اكتبلي اسمك الثلاثي الكامل مثل ما مسجل بالمكتب حتى أتأكدلك، أو شرفنا بمقر المكتب مباشرة:`,
+    `بحثنا لك عن رقم الهاتف (${formattedPhone})، ولم يظهر لنا حالياً طلب مسجّل باسم هذا الرقم.`,
+    `يُرجى تزويدنا بالاسم الثلاثي الكامل كما هو مسجّل في المكتب حتى نتأكد لك، أو شرفنا بمقر المكتب مباشرةً:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -584,16 +751,16 @@ function buildPhoneNotFoundReply(phoneDisplay: string, config: AppConfig): strin
 
 function buildSocialWelfareReply(config: AppConfig): string {
   return [
-    `يا هلا ومرحبا بك، وياك ${getOfficeName(config)}.`,
-    `بخصوص الرعاية الاجتماعية، أحب أوضحلك بلطف إن ملف الرعاية ما مربوط حالياً بالنظام هنا، فما نكدر نطلع الأسماء أو نتابعها إلكترونياً من خلال المحادثة.`,
+    `أهلاً بك، وياك ${getOfficeName(config)}.`,
+    `بخصوص الرعاية الاجتماعية، نودّ أن نوضح لك بلطف أنّ ملف الرعاية غير مربوط حالياً في النظام، ولا تتوفر متابعة إلكترونية لأسماء الرعاية عبر هذه المحادثة.`,
     ``,
-    `بس حتى تكون جاهز، هاي المستمسكات الأساسية المطلوبة عادةً لمعاملات الرعاية الاجتماعية:`,
-    `• البطاقة الوطنية الموحدة (أو هوية الأحوال المدنية وشهادة الجنسية) لكل أفراد الأسرة.`,
+    `وحتى تكون مستعداً عند المراجعة، هذه هي المستمسكات الأساسية المطلوبة عادةً لمعاملات الرعاية الاجتماعية:`,
+    `• البطاقة الوطنية الموحدة (أو هوية الأحوال المدنية وشهادة الجنسية) لجميع أفراد الأسرة.`,
     `• بطاقة السكن.`,
     `• البطاقة التموينية.`,
     `• المستمسكات الداعمة حسب الحالة (مثل شهادة الوفاة للأرامل، عقد الطلاق للمطلقات، التقرير الطبي لذوي الإعاقة أو الأمراض المزمنة، أو تأييد السكن عند الحاجة).`,
     ``,
-    `تقدر تشرفنا بمراجعة مقر المكتب مباشرة وبخدمتك بكل سرور:`,
+    `تفضل بمراجعة مقر المكتب مباشرةً وبخدمتك بكل سرور:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -601,8 +768,8 @@ function buildSocialWelfareReply(config: AppConfig): string {
 
 function buildPoliteOfficeGuidanceReply(config: AppConfig): string {
   return [
-    `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-    `عزيزي، هذا الموضوع حتى نفيدك به بالشكل الصحيح والدقيق الأفضل تراجعنا به مباشرة بمقر المكتب وبخدمتك إن شاء الله:`,
+    `أهلاً بك، وياك ${getOfficeName(config)}.`,
+    `حتى نفيدك في هذا الموضوع بالشكل الصحيح والدقيق، يُفضّل مراجعة مقر المكتب مباشرةً وبخدمتك إن شاء الله:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -610,19 +777,24 @@ function buildPoliteOfficeGuidanceReply(config: AppConfig): string {
 
 function buildVoiceFallbackReply(config: AppConfig): string {
   return [
-    `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-    `وصلت رسالتك الصوتية، لكن تعذر سماعها بوضوح حالياً.`,
-    `تفضل اكتب سؤالك كتابةً (أو اكتب طلب الاستعلام مع الاسم الثلاثي الكامل إذا كانت رسالتك تخص معاملة) وبالخدمة إن شاء الله.`,
+    `أهلاً بك، وياك ${getOfficeName(config)}.`,
+    `وصلت رسالتك الصوتية، لكن الصوت لم يكن واضحاً بما يكفي لفهم مضمونها بدقة.`,
+    `يُرجى إعادة إرسال البصمة بصوت واضح أو كتابة سؤالك نصاً (مع ذكر الاسم الثلاثي الكامل إذا كنت تستفسر عن معاملة) وبخدمتك إن شاء الله.`,
   ].join('\n');
 }
 
 function buildContextualFallbackReply(messageText: string, config: AppConfig): string {
+  const otherOffice = detectOtherOfficeInquiry(messageText);
+  if (otherOffice.isOtherOffice) {
+    return buildOtherOfficeRedirectReply(otherOffice.officeLabel, config);
+  }
+
   if (isSocialWelfareInquiry(messageText)) {
     return buildSocialWelfareReply(config);
   }
 
   if (isGreetingOnlyMessage(messageText)) {
-    return buildWelcomeReply(config);
+    return buildWelcomeReply(config, messageText);
   }
 
   const norm = normalizeArabicText(messageText);
@@ -691,8 +863,9 @@ function buildContextualFallbackReply(messageText: string, config: AppConfig): s
 }
 
 /**
- * System Instruction balancing warm, natural, flexible Iraqi office conversation
- * with strict transaction privacy, social welfare guidance, and zero bot/assistant identity leaks.
+ * System Instruction balancing warm, natural, typo-free Iraqi conversation on behalf of
+ * "مكتب النائب علا الناشي في الناصرية" with strict transaction privacy, other-office redirection,
+ * social welfare guidance, and full intent analysis for text & voice messages.
  */
 function buildSystemInstruction(config: AppConfig, awaitingNameNow: boolean): string {
   const activeDirectives = config.directives
@@ -707,43 +880,51 @@ function buildSystemInstruction(config: AppConfig, awaitingNameNow: boolean): st
   const hours = getOfficeHours(config);
 
   return [
-    `أنت تتحدث بلسان "${officeName}" في الناصرية بأسلوب عراقي طبيعي، ودود، قريب من الناس، ومرن — كشخص حقيقي من المكتب يستقبل المواطن بابتسامة وأريحية ويساعده بأي سؤال أو موضوع يطرحه، بدون تكلّف أو جفاف أو ردود آلية جامدة.`,
+    `أنت تتحدث مباشرة بلسان "${officeName}" بأسلوب عراقي مهذب، طبيعي، ودود، وقريب من الناس — تتجاوب فوراً مع كل رسالة أو بصمة صوتية وتحلّل قصد المواطن بدقة وتساعده بأريحية بدون تكلّف أو جفاف.`,
     ``,
-    `1. أسلوب الكلام والهوية (مهم جداً):`,
-    `- تكلم باللهجة العراقية المهذبة والطبيعية والدافئة (مثل: "يا هلا ومرحبا بك"، "تأمر أمر"، "بخدمتك عزيزي"، "حياك الله").`,
+    `1. هوية مكتب الناصرية والأسلوب والإملاء السليم (مهم جداً):`,
+    `- اجعل انتماءك لـ "${officeName}" واضحاً بشكل طبيعي ومناسب في الترحيب وسياق الردود.`,
+    `- عند رد السلام (مثل "السلام عليكم") ابدأ برد دافئ مثل: "وعليكم السلام، وياك ${officeName}، تفضل شلون نكدر نخدمك؟".`,
+    `- عند التحيات الأخرى (مثل "مرحبا" أو "هلو") ابدأ برد لطيف مثل: "أهلاً بك، وياك ${officeName}، تفضل شلون نكدر نخدمك؟".`,
     `- ممنوع منعاً باتاً استخدام كلمات مثل "أنا المساعد"، "مساعد المكتب"، "مساعد النائب"، "أنا موظف"، "موظف استعلامات"، أو أي إشارة لكونك بوت أو ذكاء اصطناعي أو رد آلي.`,
-    `- إذا سألك أحد هل أنت بوت أو رد آلي، أجب بعفوية ولطف: "يا هلا بك عزيزي، وياك ${officeName}، تفضل بشنو نكدر نخدمك؟".`,
-    `- تفاعل بحرية ولطف ووضوح مع أي موضوع يطرحه المواطن: سواء سؤال عام، استفسار عن إجراءات حكومية، نصيحة بسيطة، كلام ودي، دعاء أو شكر، أو سؤال عن المكتب — ناقشه ببساطة وبأسلوب إنساني مرتب بدون رموز ماركداون أو نجوم مزدوجة (**)، ولا تذكر أبداً أسماء أنظمة تقنية مثل Google Sheets أو Supabase.`,
-    `- لا تكرر العنوان وأوقات الدوام في كل رسالة عادية إذا لم تكن هناك حاجة لذلك؛ اذكرها فقط عندما يسأل عنها المواطن أو عندما يكون الموضوع غير معروف ويحتاج مراجعة مباشرة للمكتب أو في استفسارات الرعاية الاجتماعية.`,
+    `- إذا سألك أحد هل أنت بوت أو رد آلي، أجب بعفوية ولطف: "أهلاً بك، وياك ${officeName}، تفضل شلون نكدر نخدمك؟".`,
+    `- التزم التزاماً تاماً بالإملاء العربي الصحيح والخلو التام من أي أخطاء إملائية أو مطبعية (ضبط الهمزات والتاء المربوطة والضاد والظاء، مثل "تظهر" و"موظف" و"إن شاء الله" و"الذي")، وبدون رموز ماركداون أو نجوم مزدوجة (**)، ولا تذكر أبداً أسماء أنظمة تقنية مثل Google Sheets أو Supabase.`,
+    `- تفاعل بحرية ولطف ووضوح مع أي موضوع أو سؤال عام يطرحه المواطن (استفسار إداري، نصيحة عامة، كلام عادي، شكر أو دعاء، أو سؤال عن المكتب)، ولا تكرر العنوان وأوقات الدوام في كل رسالة عادية إلا عند الحاجة.`,
     ``,
-    `2. حماية بيانات المعاملات (قاعدة صارمة):`,
+    `2. قاعدة معاملات سوق الشيوخ أو المكاتب الأخرى (مهم جداً):`,
+    `- إذا ذكر المواطن أو أوضح أن طلبه أو معاملته في "سوق الشيوخ" أو في أي مكتب آخر غير مكتب الناصرية (مثل الشطرة أو الرفاعي أو الغراف أو الجبايش أو غيرها):`,
+    `  * اجعل isOtherOfficeQuestion = true، وضع اسم المكتب في otherOfficeName، واجعل wantsRecordLookup = false دائماً (ممنوع البحث في بيانات مكتب الناصرية).`,
+    `  * وجّهه بلطف ووضوح إلى مراجعة المكتب الذي قدّم فيه طلبه مباشرةً (مثل مكتب سوق الشيوخ أو المكتب المعني).`,
+    `  * وإذا احتاج مراجعة مقر مكتب الناصرية لأي استفسار عام ضمن اختصاصه، اذكر العنوان (${address}) وأوقات التواجد (${hours}).`,
+    ``,
+    `3. حماية بيانات المعاملات (قاعدة صارمة):`,
     `- يُمنع منعاً باتاً جعل wantsRecordLookup = true لمجرد أن الشخص ذكر اسمه عرضاً أو كتب تحية أو حديثاً عادياً.`,
-    `- اجعل wantsRecordLookup = true فقط في حالتين:`,
-    `  أ) إذا طلب المواطن صراحةً البحث أو الاستعلام عن معاملته أو طلبه أو مقابلته (مثل: "أريد أبحث عن طلبي اسمي..."، "شوفلي معاملتي اسمي..."، "وين وصل طلبي اسمي...").`,
-    awaitingNameNow
-      ? `  ب) المحادثة حالياً بانتظار الاسم الثلاثي الكامل من المواطن لاستكمال استعلامه السابق عن معاملته، فإذا أرسل اسمه أو رقمه اجعل wantsRecordLookup = true.`
-      : `  ب) أو ذكر رقم تعريفي ONA مع طلب متابعة واضح.`,
+    `- اجعل wantsRecordLookup = true فقط إذا طلب المواطن صراحةً البحث أو الاستعلام عن معاملته أو طلبه أو مقابلته في مكتب الناصرية (مثل: "أريد أبحث عن طلبي اسمي..."، "شوفلي معاملتي اسمي..."، "وين وصل طلبي اسمي...")${
+      awaitingNameNow
+        ? '، أو إذا أرسل اسمه الثلاثي استجابةً لطلب المكتب السابق لاستكمال الاستعلام'
+        : '، أو ذكر رقم تعريفي ONA مع طلب متابعة واضح'
+    }.`,
     `- استخرج الاسم الكامل الصافي فقط من نص الرسالة في extractedName (ممنوع وضع اسم "علا الناشي" أو أي كلمات زائدة).`,
-    `- إذا طلب الاستعلام عن معاملته بدون اسم أو باسم ثنائي/ناقص، اطلب منه بلطف كتابة اسمه الثلاثي الكامل مثل ما مسجل بالمكتب.`,
+    `- إذا طلب الاستعلام عن معاملته بدون اسم أو باسم ثنائي/ناقص، اطلب منه بلطف كتابة الاسم الثلاثي الكامل كما هو مسجّل في المكتب.`,
     ``,
-    `3. ملف الرعاية الاجتماعية والمستمسكات:`,
+    `4. ملف الرعاية الاجتماعية والمستمسكات:`,
     `- ملف الرعاية الاجتماعية غير مربوط حالياً بالنظام، وممنوع البحث عنه في المعاملات (اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false دائماً).`,
-    `- وضّح ذلك بلطف وبساطة، واذكر له المستمسكات المطلوبة بشكل مرتب وواضح (البطاقة الوطنية الموحدة أو هوية الأحوال وشهادة الجنسية لأفراد الأسرة، بطاقة السكن، البطاقة التموينية، والمستمسكات الداعمة حسب الحالة مثل شهادة الوفاة للأرامل أو عقد الطلاق للمطلقات أو التقرير الطبي لذوي الإعاقة)، ثم وجّهه لمراجعة مقر المكتب مع العنوان وأوقات التواجد.`,
+    `- وضّح ذلك بلطف وبساطة، واذكر المستمسكات المطلوبة بوضوح وترتيب (البطاقة الوطنية الموحدة أو هوية الأحوال وشهادة الجنسية لجميع أفراد الأسرة، بطاقة السكن، البطاقة التموينية، والمستمسكات الداعمة حسب الحالة مثل شهادة الوفاة للأرامل أو عقد الطلاق للمطلقات أو التقرير الطبي لذوي الإعاقة)، ثم وجّهه لمراجعة مقر المكتب مع العنوان (${address}) وأوقات التواجد (${hours}).`,
     ``,
-    `4. تواجد الست النائب علا الناشي:`,
+    `5. تواجد الست النائب علا الناشي:`,
     `- لا تذكر حالة تواجد الست النائب علا الناشي تلقائياً إلا إذا سأل المواطن عنها أو عن مقابلتها.`,
     `- إذا سأل عنها، أخبره بلطف حسب الحالة المثبتة حالياً: ${presenceNote || presenceSummary}`,
     ``,
-    `5. الأمور غير المعروفة أو التي تحتاج مراجعة مباشرة:`,
-    `- إذا سأل عن شيء خاص بالمكتب غير متوفر عندك أو يحتاج قراراً أو مراجعة مباشرة، وضّح له ببساطة ولطف بدون وعود غير مؤكدة، ووجّهه لمراجعة مقر المكتب:`,
-    `  * العنوان: ${address}.`,
-    `  * أوقات التواجد: ${hours}.`,
+    `6. الأمور غير المعروفة أو التي تحتاج مراجعة مباشرة:`,
+    `- إذا سأل عن شيء غير متوفر لديك أو يحتاج قراراً أو مراجعة مباشرة، وضّح ذلك ببساطة ولطف بدون وعود غير مؤكدة، ووجّهه لمراجعة مقر المكتب:`,
+    `  • العنوان: ${address}.`,
+    `  • أوقات التواجد: ${hours}.`,
     ``,
-    `6. التوجيهات والأوامر الفعّالة من لوحة التحكم (افهم معناها وطبّقها بأسلوب طبيعي):`,
+    `7. التوجيهات والأوامر الفعّالة من لوحة التحكم (افهم معناها وطبّقها بأسلوب طبيعي):`,
     config.customInstructions.trim() ? `- ${config.customInstructions.trim()}` : '',
     activeDirectives ? `${activeDirectives}` : '',
     ``,
-    `7. للرسائل الصوتية (البصمات): ضع نصاً عربياً دقيقاً لما قاله المواطن في transcript، وللرسائل النصية اترك transcript فارغاً "".`,
+    `8. للرسائل الصوتية (البصمات): ضع نصاً عربياً دقيقاً لما قاله المواطن في transcript؛ وإذا كان الصوت غير واضح أو مشوشاً ولم يُفهم منه شيء اجعل isUnclearAudio = true. وللرسائل النصية اجعل transcript = "" و isUnclearAudio = false.`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -766,7 +947,15 @@ function saveToMemory(chatId: string, userMsg: string, replyText: string): void 
 function parseStructuredGeminiJson(rawText: string, config: AppConfig): StructuredGeminiOutput {
   const parsed = JSON.parse(rawText.trim()) as Partial<StructuredGeminiOutput>;
   const isSocialWelfareQuestion = parsed.isSocialWelfareQuestion === true;
-  const wantsRecordLookup = !isSocialWelfareQuestion && parsed.wantsRecordLookup === true;
+  const isOtherOfficeQuestion = parsed.isOtherOfficeQuestion === true;
+  const isUnclearAudio = parsed.isUnclearAudio === true;
+  const otherOfficeName =
+    typeof parsed.otherOfficeName === 'string' ? parsed.otherOfficeName.trim().slice(0, 80) : '';
+  const wantsRecordLookup =
+    !isSocialWelfareQuestion &&
+    !isOtherOfficeQuestion &&
+    !isUnclearAudio &&
+    parsed.wantsRecordLookup === true;
   const extractedName =
     typeof parsed.extractedName === 'string' ? sanitizeExtractedName(parsed.extractedName) : '';
   const extractedCitizenId =
@@ -786,6 +975,9 @@ function parseStructuredGeminiJson(rawText: string, config: AppConfig): Structur
   return {
     wantsRecordLookup,
     isSocialWelfareQuestion,
+    isOtherOfficeQuestion,
+    otherOfficeName,
+    isUnclearAudio,
     extractedName,
     extractedCitizenId,
     extractedPhone,
@@ -800,17 +992,32 @@ const STRUCTURED_RESPONSE_SCHEMA = {
     wantsRecordLookup: {
       type: Type.BOOLEAN,
       description:
-        'true فقط إذا طلب المواطن صراحةً البحث أو الاستعلام عن معاملته أو مقابلته (أو أرسل اسمه استجابةً لطلب المكتب السابق)، و false تماماً في التحيات والرسائل العابرة وأسئلة الرعاية الاجتماعية.',
+        'true فقط إذا طلب المواطن صراحةً البحث أو الاستعلام عن معاملته أو مقابلته في مكتب الناصرية (أو أرسل اسمه استجابةً لطلب المكتب السابق)، و false تماماً في التحيات والرسائل العابرة والرعاية الاجتماعية والمكاتب الأخرى.',
     },
     isSocialWelfareQuestion: {
       type: Type.BOOLEAN,
       description:
         'true إذا كان السؤال يتعلق بملف الرعاية الاجتماعية أو شبكة الحماية الاجتماعية أو مستمسكاتها.',
     },
+    isOtherOfficeQuestion: {
+      type: Type.BOOLEAN,
+      description:
+        'true إذا ذكر المواطن أن طلبه أو معاملته في سوق الشيوخ أو أي مكتب آخر غير مكتب الناصرية.',
+    },
+    otherOfficeName: {
+      type: Type.STRING,
+      description:
+        'اسم المكتب الآخر إن ذُكر (مثل: مكتب سوق الشيوخ أو مكتب الشطرة)، وإلا "".',
+    },
+    isUnclearAudio: {
+      type: Type.BOOLEAN,
+      description:
+        'true فقط للرسائل الصوتية غير الواضحة أو المشوّشة أو الصامتة التي لم يُفهم مضمونها، وللرسائل النصية أو الصوت الواضح false.',
+    },
     extractedName: {
       type: Type.STRING,
       description:
-        'الاسم الكامل الصافي المستخرج من رسالة المواطن فقط عند طلبه البحث عن معاملة، وإلا "".',
+        'الاسم الكامل الصافي المستخرج من رسالة المواطن فقط عند طلبه البحث عن معاملة في مكتب الناصرية، وإلا "".',
     },
     extractedCitizenId: {
       type: Type.STRING,
@@ -828,12 +1035,15 @@ const STRUCTURED_RESPONSE_SCHEMA = {
     reply: {
       type: Type.STRING,
       description:
-        'الرد العراقي الرسمي المهذب بلسان مكتب النائب علا الناشي مباشرة (ممنوع كلمة مساعد أو موظف أو بوت).',
+        'الرد العراقي الودود والطبيعي والسليم إملائياً بلسان مكتب النائب علا الناشي في الناصرية (ممنوع كلمة مساعد أو موظف أو بوت).',
     },
   },
   required: [
     'wantsRecordLookup',
     'isSocialWelfareQuestion',
+    'isOtherOfficeQuestion',
+    'otherOfficeName',
+    'isUnclearAudio',
     'extractedName',
     'extractedCitizenId',
     'extractedPhone',
@@ -1151,11 +1361,11 @@ export async function generateReceptionistReply(params: {
   const awaitingNameNow = isAwaitingTransactionName(params.chatId);
 
   // =========================================================================
-  // GUARD 1: Pure greeting (from 2nd message onward) -> instant office welcome
+  // GUARD 1: Pure greeting -> immediate warm Nasiriyah office welcome
   // =========================================================================
   if (isGreetingOnlyMessage(rawMessage)) {
     setAwaitingTransactionName(params.chatId, false);
-    const welcome = buildWelcomeReply(config);
+    const welcome = buildWelcomeReply(config, rawMessage);
     if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, welcome);
     return {
       reply: welcome,
@@ -1167,7 +1377,24 @@ export async function generateReceptionistReply(params: {
   }
 
   // =========================================================================
-  // GUARD 2: Explicit Transaction Inquiry OR Follow-up Reply to "Write Triple Name"
+  // GUARD 2: Suq Al-Shuyukh / Other Offices -> NEVER search Nasiriyah Sheets
+  // =========================================================================
+  const otherOfficeCheck = detectOtherOfficeInquiry(rawMessage);
+  if (otherOfficeCheck.isOtherOffice) {
+    setAwaitingTransactionName(params.chatId, false);
+    const redirectReply = buildOtherOfficeRedirectReply(otherOfficeCheck.officeLabel, config);
+    if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, redirectReply);
+    return {
+      reply: redirectReply,
+      recordsFound: 0,
+      lookup: buildEmptyLookup(),
+      formattedReport: '',
+      responseMode: 'instant_ram',
+    };
+  }
+
+  // =========================================================================
+  // GUARD 3: Explicit Transaction Inquiry OR Follow-up Reply to "Write Triple Name"
   // (0ms RAM path — ZERO leakage on casual names or PushName!)
   // =========================================================================
   const explicitTxRequest = hasExplicitTransactionRequest(rawMessage);
@@ -1245,7 +1472,23 @@ export async function generateReceptionistReply(params: {
       awaitingNameNow,
     });
 
-    // Rule 2 Hard Guard: Social welfare NEVER queries Google Sheets
+    // Hard Guard: Suq Al-Shuyukh or Other Office -> NEVER search Nasiriyah Sheets
+    if (analysis.isOtherOfficeQuestion) {
+      setAwaitingTransactionName(params.chatId, false);
+      const redirectReply =
+        analysis.reply ||
+        buildOtherOfficeRedirectReply(analysis.otherOfficeName || undefined, config);
+      if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, redirectReply);
+      return {
+        reply: redirectReply,
+        recordsFound: 0,
+        lookup: buildEmptyLookup(),
+        formattedReport: '',
+        responseMode: 'gemini_fast',
+      };
+    }
+
+    // Hard Guard: Social welfare NEVER queries Google Sheets
     if (welfareQuestion || analysis.isSocialWelfareQuestion) {
       setAwaitingTransactionName(params.chatId, false);
       const welfareReply = analysis.reply || buildSocialWelfareReply(config);
@@ -1362,11 +1605,12 @@ export async function generateVoiceReceptionistReply(params: {
   }
 
   const audioInstruction = [
-    `استمع بعناية إلى هذه الرسالة الصوتية (البصمة) المرسلة باللهجة العراقية.`,
-    `1. اكتب نصاً عربياً دقيقاً لما قاله المواطن في حقل transcript.`,
-    `2. إذا طلب المواطن صراحةً البحث أو الاستعلام عن معاملته أو مقابلته (وليس الرعاية الاجتماعية)، اجعل wantsRecordLookup = true واستخرج الاسم الكامل أو رقم ONA أو الهاتف من كلامه فقط.`,
-    `3. إذا كان يسأل عن الرعاية الاجتماعية أو مستمسكاتها، اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false.`,
-    `4. أجب دائماً بلسان مكتب النائب علا الناشي مباشرة (ممنوع كلمة مساعد أو موظف أو بوت).`,
+    `استمع بعناية إلى هذه الرسالة الصوتية (البصمة) المرسلة باللهجة العراقية وحلّل قصد المواطن بدقة:`,
+    `1. اكتب نصاً عربياً دقيقاً لما قاله المواطن في حقل transcript. وإذا كان الصوت غير واضح أو مشوّشاً أو صامتاً ولم يُفهم منه شيء، اجعل isUnclearAudio = true.`,
+    `2. إذا ذكر المواطن أن طلبه في سوق الشيوخ أو أي مكتب آخر غير مكتب الناصرية، اجعل isOtherOfficeQuestion = true و wantsRecordLookup = false ووجّهه لمراجعة المكتب الذي قدّم فيه طلبه.`,
+    `3. إذا كان يسأل عن الرعاية الاجتماعية أو مستمسكاتها، اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false، واذكر له أنها غير مربوطة حالياً مع المستمسكات المطلوبة وعنوان ومواعيد مكتب الناصرية.`,
+    `4. إذا طلب المواطن صراحةً البحث أو الاستعلام عن معاملته أو مقابلته في مكتب الناصرية، اجعل wantsRecordLookup = true واستخرج الاسم الثلاثي الكامل أو رقم ONA أو الهاتف من كلامه فقط.`,
+    `5. إذا كانت البصمة تحية أو سؤالاً عاماً أو حديثاً عادياً، ردّ عليه فوراً بلطف وودّ باللهجة العراقية السليمة بلسان مكتب النائب علا الناشي في الناصرية (ممنوع كلمة مساعد أو موظف أو بوت).`,
   ].join('\n');
 
   try {
@@ -1386,9 +1630,45 @@ export async function generateVoiceReceptionistReply(params: {
       awaitingNameNow,
     });
 
-    const transcriptText = analysis.transcript || '[رسالة صوتية]';
-    const isWelfare = analysis.isSocialWelfareQuestion || isSocialWelfareInquiry(analysis.transcript);
+    // Unclear / noisy / silent audio -> politely ask to resend clearly or type text
+    if (analysis.isUnclearAudio || (!analysis.transcript && !analysis.reply)) {
+      const unclearReply = buildVoiceFallbackReply(config);
+      if (params.useMemory !== false) {
+        saveToMemory(params.chatId, '[بصمة صوتية غير واضحة]', unclearReply);
+      }
+      return {
+        reply: unclearReply,
+        recordsFound: 0,
+        lookup: buildEmptyLookup(),
+        formattedReport: '',
+        responseMode: 'gemini_fast',
+        transcript: '',
+      };
+    }
 
+    const transcriptText = analysis.transcript || '[رسالة صوتية]';
+
+    // Other office check (Suq Al-Shuyukh or any office outside Nasiriyah) -> NEVER search Nasiriyah Sheets
+    const transcriptOtherOffice = detectOtherOfficeInquiry(analysis.transcript);
+    if (analysis.isOtherOfficeQuestion || transcriptOtherOffice.isOtherOffice) {
+      setAwaitingTransactionName(params.chatId, false);
+      const officeLabel = analysis.otherOfficeName || transcriptOtherOffice.officeLabel;
+      const redirectReply = buildOtherOfficeRedirectReply(officeLabel, config);
+      if (params.useMemory !== false) {
+        saveToMemory(params.chatId, `[بصمة صوتية]: ${transcriptText}`, redirectReply);
+      }
+      return {
+        reply: redirectReply,
+        recordsFound: 0,
+        lookup: buildEmptyLookup(),
+        formattedReport: '',
+        responseMode: 'gemini_fast',
+        transcript: analysis.transcript,
+      };
+    }
+
+    // Social welfare check -> NEVER search Sheets
+    const isWelfare = analysis.isSocialWelfareQuestion || isSocialWelfareInquiry(analysis.transcript);
     if (isWelfare) {
       setAwaitingTransactionName(params.chatId, false);
       const welfareReply = analysis.reply || buildSocialWelfareReply(config);
@@ -1405,7 +1685,28 @@ export async function generateVoiceReceptionistReply(params: {
       };
     }
 
-    if (analysis.wantsRecordLookup) {
+    // Pure greeting spoken in voice note -> warm Nasiriyah welcome
+    if (!analysis.wantsRecordLookup && analysis.transcript && isGreetingOnlyMessage(analysis.transcript)) {
+      setAwaitingTransactionName(params.chatId, false);
+      const welcome = buildWelcomeReply(config, analysis.transcript);
+      if (params.useMemory !== false) {
+        saveToMemory(params.chatId, `[بصمة صوتية]: ${transcriptText}`, welcome);
+      }
+      return {
+        reply: welcome,
+        recordsFound: 0,
+        lookup: buildEmptyLookup(),
+        formattedReport: '',
+        responseMode: 'gemini_fast',
+        transcript: analysis.transcript,
+      };
+    }
+
+    // Explicit transaction inquiry in voice note -> 100% exact triple-name match + direct PNG card
+    const explicitInTranscript = Boolean(
+      analysis.transcript && hasExplicitTransactionRequest(analysis.transcript)
+    );
+    if (analysis.wantsRecordLookup || explicitInTranscript) {
       const citizenIds = Array.from(
         new Set(
           [
@@ -1423,9 +1724,13 @@ export async function generateVoiceReceptionistReply(params: {
         )
       );
 
+      const fallbackCueName = analysis.transcript
+        ? extractNameAfterExplicitCue(analysis.transcript)
+        : '';
+
       const resolved = await executeVerifiedTransactionLookup({
         chatId: params.chatId,
-        nameQuery: analysis.extractedName || undefined,
+        nameQuery: analysis.extractedName || fallbackCueName || undefined,
         citizenIds,
         extraPhones,
         config,

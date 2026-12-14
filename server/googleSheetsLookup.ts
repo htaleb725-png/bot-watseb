@@ -1418,14 +1418,14 @@ export function formatAllowedCitizenReport(bundle: CitizenLookupBundle): string 
 
   if (bundle.ambiguousMatch) {
     const queryLabel = bundle.ambiguousQueryName ? ` (${bundle.ambiguousQueryName})` : '';
-    return `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي.\nيوجد أكثر من سجل مطابق للاسم الثلاثي${queryLabel}، وحفاظاً على خصوصية بيانات المراجعين يرجى تزويدنا بالاسم الرباعي الكامل أو رقم الهاتف المسجل في الطلب (أو الرقم التعريفي ONA) لتأكيد السجل الخاص بك بدقة.`;
+    return `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي في الناصرية.\nيوجد أكثر من سجل مطابق للاسم الثلاثي${queryLabel}، وحفاظاً على خصوصية بيانات المراجعين يُرجى تزويدنا بالاسم الرباعي الكامل أو رقم الهاتف المسجّل في الطلب (أو الرقم التعريفي ONA) لتأكيد السجل الخاص بك بدقة.`;
   }
 
   if (bundle.totalRequests > 0) {
     const nameDisplay = bundle.citizenName || 'الكريم';
-    const requestWord = bundle.totalRequests === 1 ? 'طلب مسجل' : 'طلبات مسجلة';
+    const requestWord = bundle.totalRequests === 1 ? 'طلب مسجّل' : 'طلبات مسجّلة';
     const lines: string[] = [
-      `أهلاً وسهلاً بك أخي/أختي ${nameDisplay}، وياك مكتب النائب علا الناشي.`,
+      `أهلاً وسهلاً بك أخي/أختي ${nameDisplay}، وياك مكتب النائب علا الناشي في الناصرية.`,
       `لديك (${bundle.totalRequests}) ${requestWord} لدينا بالتفاصيل التالية:`,
     ];
 
@@ -1471,12 +1471,12 @@ export function formatAllowedCitizenReport(bundle: CitizenLookupBundle): string 
     }
 
     lines.push('');
-    lines.push('بالخدمة دائماً، وأهلاً وسهلاً بك في مكتب النائب علا الناشي.');
+    lines.push('بالخدمة دائماً، وأهلاً وسهلاً بك في مكتب النائب علا الناشي في الناصرية.');
     return lines.join('\n');
   }
 
   if (bundle.registeredInInquiriesOnly && bundle.citizenName) {
-    return `أهلاً وسهلاً بك أخي/أختي ${bundle.citizenName}، وياك مكتب النائب علا الناشي.\nاسمك مسجل لدينا في ${bundle.registeredSourceLabel || 'قسم الاستعلامات والمراجعين'}، ولا يوجد حالياً طلب مسجل في قسم الإدارة والمعاملات أو قسم مقابلات النائب.`;
+    return `أهلاً وسهلاً بك أخي/أختي ${bundle.citizenName}، وياك مكتب النائب علا الناشي في الناصرية.\nاسمك مسجّل لدينا في ${bundle.registeredSourceLabel || 'قسم الاستعلامات والمراجعين'}، ولا يوجد حالياً طلب مسجّل في قسم الإدارة والمعاملات أو قسم مقابلات النائب.`;
   }
 
   return '';

@@ -249,19 +249,35 @@ export function createDigitalInquiryCard(
 
     items.push({
       kind: 'extra',
-      categoryLabel: ex.sectionLabel || 'طلب مسجل',
-      title: ex.sectionLabel || 'طلب مسجل',
+      categoryLabel: ex.sectionLabel || 'طلب مسجّل',
+      title: ex.sectionLabel || 'طلب مسجّل',
       status: ex.fields[0]?.value || 'قيد المتابعة',
       publicDetails,
     });
   }
 
-  const officeName = config.officeInfo.officeName?.trim() || 'مكتب النائب علا الناشي';
+  const rawOfficeName = config.officeInfo.officeName?.trim() || '';
+  const officeName =
+    !rawOfficeName || rawOfficeName === 'مكتب النائب علا الناشي'
+      ? 'مكتب النائب علا الناشي في الناصرية'
+      : rawOfficeName;
   const officeAddress =
     config.officeInfo.address?.trim() || 'الناصرية – حي الشموخ، مقابل مجمع تينا السكني';
   const officeHours =
     config.officeInfo.workingHours?.trim() ||
     'يومياً من الساعة 8:00 صباحاً وحتى الساعة 12:00 ظهراً';
+
+  const rawHeaderTitle = settings.headerTitle?.trim() || '';
+  const headerTitle =
+    !rawHeaderTitle || rawHeaderTitle === 'مكتب النائب علا الناشي'
+      ? officeName
+      : rawHeaderTitle;
+
+  const rawHeaderSubtitle = settings.headerSubtitle?.trim() || '';
+  const headerSubtitle =
+    !rawHeaderSubtitle || rawHeaderSubtitle === 'مكتب النائب علا الناشي – متابعة طلبات المواطنين'
+      ? 'مكتب النائب علا الناشي في الناصرية – متابعة طلبات المواطنين'
+      : rawHeaderSubtitle;
 
   const card: DigitalInquiryCard = {
     id,
@@ -276,13 +292,12 @@ export function createDigitalInquiryCard(
     items,
     closingMessage:
       settings.closingMessage?.trim() ||
-      'نؤكد لكم حرص مكتب النائب علا الناشي على متابعة معاملتكم بكل اهتمام وأمانة، ونسعد دائماً بخدمتكم واستقبالكم في مقر المكتب.',
+      'نؤكد لكم حرص مكتب النائب علا الناشي في الناصرية على متابعة معاملتكم بكل اهتمام وأمانة، ونسعد دائماً بخدمتكم واستقبالكم في مقر المكتب.',
     theme: settings.theme,
     primaryColor: settings.primaryColor,
     secondaryColor: settings.secondaryColor,
-    headerTitle: settings.headerTitle?.trim() || officeName,
-    headerSubtitle:
-      settings.headerSubtitle?.trim() || 'مكتب النائب علا الناشي – متابعة طلبات المواطنين',
+    headerTitle,
+    headerSubtitle,
     showCitizenName,
     citizenNameLabel,
     showOfficeFooter: settings.showOfficeFooter,

@@ -120,7 +120,7 @@ export function TrainingSection({ config, onSaveConfig, onSimulate }: TrainingSe
     try {
       await onSaveConfig({
         officeInfo: {
-          officeName: officeName.trim() || 'مكتب النائب علا الناشي',
+          officeName: officeName.trim() || 'مكتب النائب علا الناشي في الناصرية',
           address: address.trim(),
           workingHours: workingHours.trim(),
           mpPresenceStatus: presenceStatus,
@@ -201,7 +201,7 @@ export function TrainingSection({ config, onSaveConfig, onSimulate }: TrainingSe
               htmlFor="presence-note"
               className="block text-sm font-medium text-slate-800 mb-2"
             >
-              الصيغة الإرشادية لحالة التواجد (يعتمدها موظف الاستعلامات في ردوده)
+              الصيغة الإرشادية لحالة التواجد (يعتمدها مكتب الناصرية في ردوده)
             </label>
             <textarea
               id="presence-note"
@@ -386,7 +386,7 @@ export function TrainingSection({ config, onSaveConfig, onSimulate }: TrainingSe
       {/* Live Iraqi Dialect Reply Simulator */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
         <div>
-          <h2 className="text-lg font-bold text-slate-900">اختبار رد موظف الاستعلامات مباشرة</h2>
+          <h2 className="text-lg font-bold text-slate-900">اختبار رد مكتب الناصرية مباشرة</h2>
           <p className="text-sm text-slate-600 mt-1">
             جرّب كتابة رسالة كمواطن (باسمه أو رقم هاتفه أو رقمه التعريفي ONA) للتأكد من التزام الرد
             باللهجة العراقية وتوجيهاتك المحفوظة ونتائج البحث من Google Sheets.
