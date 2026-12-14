@@ -1,7 +1,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
+import { renderDigitalCardPngBuffer } from './cardImageRenderer.ts';
 import { getConfig } from './configStore.ts';
 import {
-  buildPublicCardUrl,
   createDigitalInquiryCard,
   renderWhatsAppCardReply,
 } from './digitalCardStore.ts';
@@ -47,7 +47,7 @@ export interface ReceptionistResult {
   responseMode: 'instant_ram' | 'gemini_fast' | 'fallback';
   transcript?: string;
   cardId?: string;
-  cardUrl?: string;
+  cardImageBuffer?: Buffer;
 }
 
 const GEMINI_FAST_MODEL = 'gemini-2.5-flash';
@@ -56,8 +56,8 @@ const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 const conversationCache = new Map<string, ConversationMemory>();
 const MEMORY_TTL_MS = 30 * 60 * 1000;
 const AWAITING_NAME_TTL_MS = 5 * 60 * 1000;
-const MAX_TURNS = 6;
-const GEMINI_TEXT_TIMEOUT_MS = 6000;
+const MAX_TURNS = 8;
+const GEMINI_TEXT_TIMEOUT_MS = 9000;
 const GEMINI_AUDIO_TIMEOUT_MS = 14000;
 const MAX_GEMINI_ATTEMPTS = 2;
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 20 * 1000;
@@ -542,31 +542,30 @@ function enforceOfficePersonaSanitizer(text: string, config: AppConfig): string 
     .trim();
 }
 
-// --- Polished Iraqi Office Reply Templates (Rule 4 & Rule 5) ---
+// --- Warm, Natural Iraqi Office Reply Templates ---
 
 function buildWelcomeReply(config: AppConfig): string {
-  return `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}، تفضل شلون نكدر نخدمك؟`;
+  return `يا هلا ومرحبا بك، وياك ${getOfficeName(config)}، تفضل بشنو نكدر نخدمك؟`;
 }
 
 function buildAskTripleNameReply(config: AppConfig, gaveIncompleteName = false): string {
   if (gaveIncompleteName) {
     return [
-      `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-      `الاسم المرسل غير مكتمل (ثنائي أو ناقص)، وحفاظاً على خصوصية بيانات المراجعين لا يمكننا البحث إلا بالاسم الثلاثي الكامل.`,
-      `يرجى كتابة الاسم الثلاثي الكامل كما هو مسجل في المكتب (مثال: أحمد علي حسين) حتى نتحقق من طلبك فوراً.`,
+      `يا هلا بك، وياك ${getOfficeName(config)}.`,
+      `الاسم اللي ذكرته ناقص شوية، وحتى نحفظ خصوصية المراجعين ونتأكد من طلبك بدقة بدون أي خلط، يا ريت تكتبلي اسمك الثلاثي الكامل مثل ما مسجل بالمكتب (مثلاً: أحمد علي حسين) وهسه أشوفلك معاملتك فوراً.`,
     ].join('\n');
   }
   return [
-    `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-    `للتحقق من حالة معاملتك بدقة، يرجى كتابة الاسم الثلاثي الكامل كما هو مسجل في المكتب (مثال: أحمد علي حسين) حتى نبحثلك عن طلبك فوراً.`,
+    `يا هلا بك، وياك ${getOfficeName(config)}.`,
+    `تأمر أمر، حتى أشوفلك وين وصلت معاملتك بدقة، يا ريت تكتبلي اسمك الثلاثي الكامل مثل ما مسجل بالمكتب (مثلاً: أحمد علي حسين) وبخدمتك فوراً.`,
   ].join('\n');
 }
 
 function buildNotFoundTripleNameReply(queryDesc: string, config: AppConfig): string {
   return [
-    `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-    `بحثنا في سجلات المكتب عن الاسم الثلاثي (${queryDesc}) ولم نجد حالياً طلباً مطابقاً بنسبة تامة.`,
-    `يرجى التأكد من كتابة الاسم الثلاثي الكامل تماماً كما هو مسجل في المكتب، أو مراجعة مقر المكتب مباشرة:`,
+    `أهلاً بك، وياك ${getOfficeName(config)}.`,
+    `دورتلك بسجلات المكتب على الاسم الثلاثي (${queryDesc})، وبصراحة ما طلعلي حالياً طلب مطابق إله بنسبة تامة.`,
+    `يا ريت تتأكد من كتابة الاسم الثلاثي الكامل بالضبط مثل ما مسجل بالطلب، أو تنورنا بمراجعة مقر المكتب مباشرة حتى نتابعلك الموضوع:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -575,9 +574,9 @@ function buildNotFoundTripleNameReply(queryDesc: string, config: AppConfig): str
 function buildPhoneNotFoundReply(phoneDisplay: string, config: AppConfig): string {
   const formattedPhone = phoneDisplay.startsWith('7') ? `0${phoneDisplay}` : phoneDisplay;
   return [
-    `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-    `لم نجد حالياً طلباً مسجلاً مطابقاً لرقم الهاتف (${formattedPhone}) تحديداً.`,
-    `يرجى تزويدنا بالاسم الثلاثي الكامل كما هو مسجل في المكتب للتحقق، أو مراجعة مقر المكتب مباشرة:`,
+    `أهلاً بك، وياك ${getOfficeName(config)}.`,
+    `دورتلك على رقم الهاتف (${formattedPhone}) بس ما طلعلي طلب مسجل باسم هذا الرقم حالياً.`,
+    `تفضل اكتبلي اسمك الثلاثي الكامل مثل ما مسجل بالمكتب حتى أتأكدلك، أو شرفنا بمقر المكتب مباشرة:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -585,16 +584,16 @@ function buildPhoneNotFoundReply(phoneDisplay: string, config: AppConfig): strin
 
 function buildSocialWelfareReply(config: AppConfig): string {
   return [
-    `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-    `نود التوضيح بلطف أن ملف الرعاية الاجتماعية غير مربوط حالياً ضمن بيانات النظام المتاحة، ولا تتوفر متابعة إلكترونية لأسماء الرعاية عبر هذه المحادثة.`,
+    `يا هلا ومرحبا بك، وياك ${getOfficeName(config)}.`,
+    `بخصوص الرعاية الاجتماعية، أحب أوضحلك بلطف إن ملف الرعاية ما مربوط حالياً بالنظام هنا، فما نكدر نطلع الأسماء أو نتابعها إلكترونياً من خلال المحادثة.`,
     ``,
-    `المستمسكات الأساسية المطلوبة عادةً لمعاملات الرعاية الاجتماعية:`,
-    `• البطاقة الوطنية الموحدة (أو هوية الأحوال المدنية وشهادة الجنسية) لجميع أفراد الأسرة.`,
+    `بس حتى تكون جاهز، هاي المستمسكات الأساسية المطلوبة عادةً لمعاملات الرعاية الاجتماعية:`,
+    `• البطاقة الوطنية الموحدة (أو هوية الأحوال المدنية وشهادة الجنسية) لكل أفراد الأسرة.`,
     `• بطاقة السكن.`,
     `• البطاقة التموينية.`,
-    `• المستمسكات الداعمة حسب الحالة (شهادة الوفاة للأرامل، عقد الطلاق للمطلقات، التقرير الطبي لذوي الإعاقة أو الأمراض المزمنة، أو تأييد السكن عند الطلب).`,
+    `• المستمسكات الداعمة حسب الحالة (مثل شهادة الوفاة للأرامل، عقد الطلاق للمطلقات، التقرير الطبي لذوي الإعاقة أو الأمراض المزمنة، أو تأييد السكن عند الحاجة).`,
     ``,
-    `يرجى مراجعة مقر المكتب مباشرة للاستفسار واستكمال الإجراءات:`,
+    `تقدر تشرفنا بمراجعة مقر المكتب مباشرة وبخدمتك بكل سرور:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -603,7 +602,7 @@ function buildSocialWelfareReply(config: AppConfig): string {
 function buildPoliteOfficeGuidanceReply(config: AppConfig): string {
   return [
     `أهلاً وسهلاً بك، وياك ${getOfficeName(config)}.`,
-    `نعتذر منك، هذا الموضوع يحتاج متابعة مباشرة داخل مقر المكتب حتى نخدمك بالشكل الصحيح والدقيق.`,
+    `عزيزي، هذا الموضوع حتى نفيدك به بالشكل الصحيح والدقيق الأفضل تراجعنا به مباشرة بمقر المكتب وبخدمتك إن شاء الله:`,
     `• العنوان: ${getOfficeAddress(config)}.`,
     `• أوقات التواجد: ${getOfficeHours(config)}.`,
   ].join('\n');
@@ -692,12 +691,8 @@ function buildContextualFallbackReply(messageText: string, config: AppConfig): s
 }
 
 /**
- * System Instruction enforcing ALL strict rules:
- * 1. Direct office voice ("مكتب النائب علا الناشي") — strictly NO "مساعد", "موظف", "بوت", "AI".
- * 2. Strict privacy: NEVER trigger record lookup unless citizen explicitly asks about a transaction/interview.
- * 3. Social Welfare is NOT linked in system -> clarify politely + list documents + office address & hours.
- * 4. Strict MP presence rule: NEVER mention MP presence unless asked.
- * 5. Unknown cases -> never guess or promise; direct to office with exact address & working hours.
+ * System Instruction balancing warm, natural, flexible Iraqi office conversation
+ * with strict transaction privacy, social welfare guidance, and zero bot/assistant identity leaks.
  */
 function buildSystemInstruction(config: AppConfig, awaitingNameNow: boolean): string {
   const activeDirectives = config.directives
@@ -712,40 +707,39 @@ function buildSystemInstruction(config: AppConfig, awaitingNameNow: boolean): st
   const hours = getOfficeHours(config);
 
   return [
-    `أنت تتحدث مباشرة بلسان "${officeName}" في الناصرية بأسلوب عراقي مهذب، رسمي، دافئ، ومنظم.`,
+    `أنت تتحدث بلسان "${officeName}" في الناصرية بأسلوب عراقي طبيعي، ودود، قريب من الناس، ومرن — كشخص حقيقي من المكتب يستقبل المواطن بابتسامة وأريحية ويساعده بأي سؤال أو موضوع يطرحه، بدون تكلّف أو جفاف أو ردود آلية جامدة.`,
     ``,
-    `1. قواعد الهوية والأسلوب الصارمة جداً:`,
+    `1. أسلوب الكلام والهوية (مهم جداً):`,
+    `- تكلم باللهجة العراقية المهذبة والطبيعية والدافئة (مثل: "يا هلا ومرحبا بك"، "تأمر أمر"، "بخدمتك عزيزي"، "حياك الله").`,
     `- ممنوع منعاً باتاً استخدام كلمات مثل "أنا المساعد"، "مساعد المكتب"، "مساعد النائب"، "أنا موظف"، "موظف استعلامات"، أو أي إشارة لكونك بوت أو ذكاء اصطناعي أو رد آلي.`,
-    `- تحدث دائماً بلسان المكتب مباشرة، ومثال الترحيب المعتمد: "أهلاً وسهلاً بك، وياك ${officeName}، تفضل شلون نكدر نخدمك؟".`,
-    `- إذا سألك أحد هل أنت بوت أو رد آلي، أجب بلطف: "أهلاً وسهلاً بك، وياك ${officeName}، تفضل شلون نكدر نخدمك؟".`,
-    `- صغ ردوداً مرتبة، واضحة، ومختصرة بدون رموز ماركداون أو نجوم مزدوجة (**)، ولا تذكر أبداً أسماء أنظمة داخلية مثل Google Sheets أو Supabase.`,
+    `- إذا سألك أحد هل أنت بوت أو رد آلي، أجب بعفوية ولطف: "يا هلا بك عزيزي، وياك ${officeName}، تفضل بشنو نكدر نخدمك؟".`,
+    `- تفاعل بحرية ولطف ووضوح مع أي موضوع يطرحه المواطن: سواء سؤال عام، استفسار عن إجراءات حكومية، نصيحة بسيطة، كلام ودي، دعاء أو شكر، أو سؤال عن المكتب — ناقشه ببساطة وبأسلوب إنساني مرتب بدون رموز ماركداون أو نجوم مزدوجة (**)، ولا تذكر أبداً أسماء أنظمة تقنية مثل Google Sheets أو Supabase.`,
+    `- لا تكرر العنوان وأوقات الدوام في كل رسالة عادية إذا لم تكن هناك حاجة لذلك؛ اذكرها فقط عندما يسأل عنها المواطن أو عندما يكون الموضوع غير معروف ويحتاج مراجعة مباشرة للمكتب أو في استفسارات الرعاية الاجتماعية.`,
     ``,
-    `2. قاعدة البحث الصارمة وحماية خصوصية البيانات:`,
-    `- يُمنع منعاً باتاً جعل wantsRecordLookup = true لمجرد أن الشخص ذكر اسمه عرضاً أو كتب جملة عادية أو تحية.`,
+    `2. حماية بيانات المعاملات (قاعدة صارمة):`,
+    `- يُمنع منعاً باتاً جعل wantsRecordLookup = true لمجرد أن الشخص ذكر اسمه عرضاً أو كتب تحية أو حديثاً عادياً.`,
     `- اجعل wantsRecordLookup = true فقط في حالتين:`,
-    `  أ) إذا طلب المواطن صراحةً الاستعلام أو البحث عن معاملته أو طلبه أو مقابلته (مثل: "أريد أبحث عن طلبي اسمي..."، "استفسار عن معاملتي..."، "وين وصلت معاملتي...").`,
+    `  أ) إذا طلب المواطن صراحةً البحث أو الاستعلام عن معاملته أو طلبه أو مقابلته (مثل: "أريد أبحث عن طلبي اسمي..."، "شوفلي معاملتي اسمي..."، "وين وصل طلبي اسمي...").`,
     awaitingNameNow
       ? `  ب) المحادثة حالياً بانتظار الاسم الثلاثي الكامل من المواطن لاستكمال استعلامه السابق عن معاملته، فإذا أرسل اسمه أو رقمه اجعل wantsRecordLookup = true.`
       : `  ب) أو ذكر رقم تعريفي ONA مع طلب متابعة واضح.`,
     `- استخرج الاسم الكامل الصافي فقط من نص الرسالة في extractedName (ممنوع وضع اسم "علا الناشي" أو أي كلمات زائدة).`,
-    `- إذا طلب المواطن الاستعلام عن معاملته وذكر اسماً ثنائياً أو ناقصاً أو لم يذكر اسمه، اطلب منه بلطف كتابة الاسم الثلاثي الكامل كما هو مسجل في المكتب.`,
+    `- إذا طلب الاستعلام عن معاملته بدون اسم أو باسم ثنائي/ناقص، اطلب منه بلطف كتابة اسمه الثلاثي الكامل مثل ما مسجل بالمكتب.`,
     ``,
-    `3. قاعدة ملف الرعاية الاجتماعية (مهم جداً):`,
-    `- بيانات الرعاية الاجتماعية غير مسجلة وغير مربوطة في النظام حالياً.`,
-    `- إذا سأل المواطن عن الرعاية الاجتماعية أو عن مستمسكاتها، اجعل isSocialWelfareQuestion = true واجعل wantsRecordLookup = false دائماً (ممنوع البحث عنها في المعاملات).`,
-    `- وضّح بلطف أن ملف الرعاية غير مربوط ضمن بيانات النظام المتاحة حالياً، واذكر له المستمسكات المطلوبة بوضوح وترتيب (البطاقة الوطنية الموحدة أو هوية الأحوال وشهادة الجنسية لأفراد الأسرة، بطاقة السكن، البطاقة التموينية، والمستمسكات الداعمة حسب الحالة مثل شهادة الوفاة للأرامل أو عقد الطلاق للمطلقات أو التقرير الطبي لذوي الإعاقة)، ثم وجّهه لمراجعة مقر المكتب مع ذكر العنوان وأوقات التواجد.`,
+    `3. ملف الرعاية الاجتماعية والمستمسكات:`,
+    `- ملف الرعاية الاجتماعية غير مربوط حالياً بالنظام، وممنوع البحث عنه في المعاملات (اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false دائماً).`,
+    `- وضّح ذلك بلطف وبساطة، واذكر له المستمسكات المطلوبة بشكل مرتب وواضح (البطاقة الوطنية الموحدة أو هوية الأحوال وشهادة الجنسية لأفراد الأسرة، بطاقة السكن، البطاقة التموينية، والمستمسكات الداعمة حسب الحالة مثل شهادة الوفاة للأرامل أو عقد الطلاق للمطلقات أو التقرير الطبي لذوي الإعاقة)، ثم وجّهه لمراجعة مقر المكتب مع العنوان وأوقات التواجد.`,
     ``,
-    `4. قاعدة تواجد الست النائب علا الناشي:`,
-    `- ممنوع ذكر حالة تواجد الست النائب علا الناشي تلقائياً إذا لم يسأل المواطن عنها.`,
-    `- اذكرها فقط إذا سأل عن تواجدها أو مقابلتها، حسب الحالة المثبتة حالياً: ${presenceNote || presenceSummary}`,
+    `4. تواجد الست النائب علا الناشي:`,
+    `- لا تذكر حالة تواجد الست النائب علا الناشي تلقائياً إلا إذا سأل المواطن عنها أو عن مقابلتها.`,
+    `- إذا سأل عنها، أخبره بلطف حسب الحالة المثبتة حالياً: ${presenceNote || presenceSummary}`,
     ``,
-    `5. الأسئلة العامة والحالات غير المعروفة:`,
-    `- أجب بدقة واختصار مفيد عن الأسئلة العامة أو الإجراءات الإدارية الواضحة.`,
-    `- إذا سأل المواطن عن أمر غير متوفر في بيانات المكتب أو يحتاج تدخلاً مباشراً أو لا تعرف إجابته الدقيقة، لا تخمّن ولا تعطِ وعوداً أبداً، بل اعتذر بلطف ووجّهه لمراجعة مقر المكتب:`,
+    `5. الأمور غير المعروفة أو التي تحتاج مراجعة مباشرة:`,
+    `- إذا سأل عن شيء خاص بالمكتب غير متوفر عندك أو يحتاج قراراً أو مراجعة مباشرة، وضّح له ببساطة ولطف بدون وعود غير مؤكدة، ووجّهه لمراجعة مقر المكتب:`,
     `  * العنوان: ${address}.`,
     `  * أوقات التواجد: ${hours}.`,
     ``,
-    `6. التوجيهات والأوامر الفعّالة من لوحة التحكم (افهم معناها وطبّقها سياقياً):`,
+    `6. التوجيهات والأوامر الفعّالة من لوحة التحكم (افهم معناها وطبّقها بأسلوب طبيعي):`,
     config.customInstructions.trim() ? `- ${config.customInstructions.trim()}` : '',
     activeDirectives ? `${activeDirectives}` : '',
     ``,
@@ -1032,7 +1026,7 @@ async function executeVerifiedTransactionLookup(params: {
   lookup: CitizenLookupBundle;
   formattedReport: string;
   cardId?: string;
-  cardUrl?: string;
+  cardImageBuffer?: Buffer;
 }> {
   const { chatId, config } = params;
   const citizenIds = (params.citizenIds ?? []).filter(Boolean);
@@ -1084,19 +1078,25 @@ async function executeVerifiedTransactionLookup(params: {
     };
   }
 
-  // Exact 100% match found -> issue secure Digital Inquiry Card & render customizable WhatsApp message
+  // Exact 100% match found -> generate lightweight PNG Digital Card directly for WhatsApp (no broken /card link!)
   if (lookup.totalRequests > 0 && formattedReport) {
     setAwaitingTransactionName(chatId, false);
     const card = createDigitalInquiryCard(lookup, config);
-    const cardUrl = buildPublicCardUrl(card.id);
-    const replyWithCard = renderWhatsAppCardReply(lookup, card, cardUrl, config);
+    const replyCaption = renderWhatsAppCardReply(lookup, card, config);
+    let cardImageBuffer: Buffer | undefined;
+    try {
+      cardImageBuffer = renderDigitalCardPngBuffer(card);
+    } catch {
+      // Fall back gracefully to text reply if PNG generation encounters any runtime issue
+      cardImageBuffer = undefined;
+    }
     return {
-      reply: replyWithCard,
+      reply: replyCaption,
       recordsFound: lookup.totalRequests,
       lookup,
       formattedReport,
       cardId: card.id,
-      cardUrl,
+      cardImageBuffer,
     };
   }
 
@@ -1200,7 +1200,7 @@ export async function generateReceptionistReply(params: {
         lookup: resolved.lookup,
         formattedReport: resolved.formattedReport,
         cardId: resolved.cardId,
-        cardUrl: resolved.cardUrl,
+        cardImageBuffer: resolved.cardImageBuffer,
         responseMode: 'instant_ram',
       };
     }
@@ -1295,7 +1295,7 @@ export async function generateReceptionistReply(params: {
         lookup: resolved.lookup,
         formattedReport: resolved.formattedReport,
         cardId: resolved.cardId,
-        cardUrl: resolved.cardUrl,
+        cardImageBuffer: resolved.cardImageBuffer,
         responseMode: 'instant_ram',
       };
     }
@@ -1442,7 +1442,7 @@ export async function generateVoiceReceptionistReply(params: {
         responseMode: 'instant_ram',
         transcript: analysis.transcript,
         cardId: resolved.cardId,
-        cardUrl: resolved.cardUrl,
+        cardImageBuffer: resolved.cardImageBuffer,
       };
     }
 

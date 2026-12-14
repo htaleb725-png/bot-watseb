@@ -510,11 +510,15 @@ class WhatsAppBotManager {
 
   /**
    * Serialized Anti-Ban WhatsApp Send Gate:
-   * Enforces a randomized 800ms–1200ms spacing between consecutive outgoing WhatsApp messages
-   * so bursts of 200+ replies never trigger automated WhatsApp spam/ban flags,
-   * while an idle bot replies immediately with zero extra wait.
+   * Enforces a randomized 800ms–1200ms spacing between consecutive outgoing WhatsApp messages.
+   * When cardImageBuffer is provided, sends the PNG card directly as a WhatsApp image with caption
+   * (with automatic safe text fallback if image upload fails).
    */
-  private sendBotReplyWithAntiBan(jid: string, replyText: string): Promise<boolean> {
+  private sendBotReplyWithAntiBan(
+    jid: string,
+    replyText: string,
+    cardImageBuffer?: Buffer
+  ): Promise<boolean> {
     let sentOk = false;
 
     const task = this.sendChain.then(async () => {
@@ -538,7 +542,22 @@ class WhatsAppBotManager {
       const echoSig = buildEchoSignature(jid, replyText);
       this.botSentTextEchoes.set(echoSig, Date.now());
 
-      const sent = await this.socket.sendMessage(jid, { text: replyText });
+      let sent: WAMessage | undefined;
+      if (cardImageBuffer && cardImageBuffer.length > 0) {
+        try {
+          sent = await this.socket.sendMessage(jid, {
+            image: cardImageBuffer,
+            mimetype: 'image/png',
+            caption: replyText,
+          });
+        } catch {
+          // Safe fallback to text reply if WhatsApp media upload transiently fails
+          sent = await this.socket.sendMessage(jid, { text: replyText });
+        }
+      } else {
+        sent = await this.socket.sendMessage(jid, { text: replyText });
+      }
+
       this.lastOutgoingSentAt = Date.now();
       if (sent?.key?.id) {
         this.botSentMessageIds.set(sent.key.id, Date.now());
@@ -791,6 +810,7 @@ class WhatsAppBotManager {
 
     try {
       let replyText = '';
+      let cardImageBuffer: Buffer | undefined;
       let recordsFound = 0;
       let responseMode: ActivityLogEntry['responseMode'] = 'gemini_fast';
       let loggedCitizenMessage = job.text.slice(0, 220);
@@ -826,6 +846,7 @@ class WhatsAppBotManager {
               useMemory: true,
             });
             replyText = voiceResult.reply;
+            cardImageBuffer = voiceResult.cardImageBuffer;
             recordsFound = voiceResult.recordsFound;
             responseMode = voiceResult.responseMode;
             if (voiceResult.transcript && voiceResult.transcript.trim()) {
@@ -844,11 +865,12 @@ class WhatsAppBotManager {
           useMemory: true,
         });
         replyText = result.reply;
+        cardImageBuffer = result.cardImageBuffer;
         recordsFound = result.recordsFound;
         responseMode = result.responseMode;
       }
 
-      const sent = await this.sendBotReplyWithAntiBan(job.jid, replyText);
+      const sent = await this.sendBotReplyWithAntiBan(job.jid, replyText, cardImageBuffer);
 
       if (!sent) {
         // Transient disconnect while waiting to send — re-queue at front so zero messages are lost

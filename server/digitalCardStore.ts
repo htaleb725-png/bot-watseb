@@ -295,13 +295,13 @@ export function createDigitalInquiryCard(
 }
 
 /**
- * Renders the WhatsApp citizen message using the admin-configured template and
- * strictly citizen-safe allowed fields ONLY. Never exposes internal/staff columns.
+ * Renders the WhatsApp image caption using the admin-configured template and
+ * strictly citizen-safe allowed fields ONLY. Never exposes internal/staff columns
+ * or broken /card links (the PNG card image is attached directly in WhatsApp).
  */
 export function renderWhatsAppCardReply(
   bundle: CitizenLookupBundle,
   card: DigitalInquiryCard,
-  cardUrl: string,
   config: AppConfig
 ): string {
   const settings = config.cardSettings;
@@ -334,23 +334,15 @@ export function renderWhatsAppCardReply(
     '{count}': String(bundle.totalRequests),
     '{details}': detailsBlocks.join('\n\n'),
     '{closing}': card.closingMessage,
-    '{card_url}': cardUrl,
+    '{card_url}': '',
   };
 
-  let rendered = settings.whatsappTemplate;
+  let rendered = settings.whatsappTemplate.replace(/^.*البطاقة الرقمية التفاعلية لطلبك.*$/gm, '');
   for (const [token, value] of Object.entries(replacements)) {
     rendered = rendered.split(token).join(value);
   }
 
-  // Collapse excessive blank lines while preserving clean paragraph spacing
-  rendered = rendered.replace(/\n{3,}/g, '\n\n').trim();
-
-  // Always guarantee the interactive digital card URL is attached
-  if (!rendered.includes(cardUrl)) {
-    rendered = `${rendered}\n\nالبطاقة الرقمية التفاعلية لطلبك (للحفظ والمشاركة):\n${cardUrl}`;
-  }
-
-  return rendered;
+  return rendered.replace(/\n{3,}/g, '\n\n').trim();
 }
 
 export function getDigitalCardById(rawId: string): DigitalInquiryCard | null {

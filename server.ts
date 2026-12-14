@@ -501,7 +501,14 @@ async function startServer(): Promise<void> {
         messageText: message,
         useMemory: false,
       });
-      res.json(result);
+      const { cardImageBuffer, ...rest } = result;
+      res.json({
+        ...rest,
+        cardImageDataUrl:
+          cardImageBuffer && cardImageBuffer.length > 0
+            ? `data:image/png;base64,${cardImageBuffer.toString('base64')}`
+            : undefined,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'تعذر إجراء المحاكاة في الوقت الحالي.',

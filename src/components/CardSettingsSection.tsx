@@ -579,15 +579,15 @@ export function CardSettingsSection({
             </div>
           </section>
 
-          {/* 4. WhatsApp Companion Message Template */}
+          {/* 4. WhatsApp Companion Caption Template */}
           <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
             <div>
               <h3 className="text-base font-bold text-slate-900">
-                4. تخصيص رسالة الواتساب المرفقة مع رابط البطاقة
+                4. تخصيص رسالة الواتساب المرفقة مع صورة البطاقة (PNG)
               </h3>
               <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                عدّل صيغة الرسالة التي تصل للمواطن عند تطابق اسمه الثلاثي بنسبة 100%. اضغط على
-                أي متغير أدناه لإدراجه مباشرة داخل النص.
+                عند مطابقة الاسم الثلاثي بنسبة 100%، يرسل البوت صورة البطاقة الرقمية مباشرة داخل
+                واتساب مرفقة بهذا النص الترحيبي (بدون روابط خارجية). اضغط على أي متغير لإدراجه.
               </p>
             </div>
 
@@ -664,19 +664,36 @@ export function CardSettingsSection({
               </div>
             ) : (
               <div className="rounded-xl border border-slate-200 bg-[#efeae2] p-4 space-y-2">
-                <div className="bg-[#d9fdd3] border border-emerald-200/70 rounded-xl rounded-tr-xs p-4 shadow-xs">
-                  <p className="text-xs font-bold text-emerald-950 mb-2">
-                    {draft.headerTitle || config.officeInfo.officeName}
-                  </p>
-                  <p className="text-xs sm:text-sm text-slate-900 whitespace-pre-line leading-relaxed break-words">
+                <div className="bg-[#d9fdd3] border border-emerald-200/70 rounded-xl rounded-tr-xs p-3 shadow-xs space-y-3">
+                  {/* Embedded PNG Card Preview inside WhatsApp bubble */}
+                  <div className="rounded-lg overflow-hidden border border-slate-200 bg-white">
+                    <div
+                      className="px-3.5 py-2.5 border-b-2 text-white"
+                      style={{
+                        backgroundColor: draft.primaryColor,
+                        borderBottomColor: draft.secondaryColor,
+                      }}
+                    >
+                      <p className="text-[10px] opacity-85 truncate">{draft.headerSubtitle}</p>
+                      <p className="text-xs font-bold truncate mt-0.5">{draft.headerTitle}</p>
+                    </div>
+                    <div className="px-3.5 py-2.5 bg-slate-50/70 space-y-1">
+                      <p className="text-xs font-bold text-slate-900">{previewCard.citizenName}</p>
+                      <p className="text-[11px] text-slate-600 truncate">
+                        {previewCard.items[0]?.title} — {previewCard.items[0]?.status}
+                      </p>
+                    </div>
+                  </div>
+
+                  <p className="text-xs sm:text-sm text-slate-900 whitespace-pre-line leading-relaxed break-words px-1">
                     {previewWhatsAppText}
                   </p>
-                  <div className="mt-2 text-left text-[11px] text-slate-500 tabular-nums">
+                  <div className="text-left text-[11px] text-slate-500 tabular-nums px-1">
                     10:24 ص
                   </div>
                 </div>
                 <p className="text-[11px] text-slate-600 text-center pt-1">
-                  نموذج تقريبي لرسالة الواتساب المرسلة للمواطن عند تطابق الاسم الثلاثي 100%
+                  نموذج مباشر لصورة البطاقة (PNG) مع الرسالة كما تصل للمواطن في واتساب
                 </p>
               </div>
             )}

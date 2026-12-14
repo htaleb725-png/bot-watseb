@@ -18,14 +18,11 @@ export const DEFAULT_CARD_FIELDS: DigitalCardFieldConfig[] = [
 
 export const DEFAULT_WHATSAPP_CARD_TEMPLATE = [
   'أهلاً وسهلاً بك أخي/أختي {name}، وياك مكتب النائب علا الناشي.',
-  'تم التحقق من طلبك المسجّل لدينا بالتفاصيل التالية:',
+  'تم التحقق من طلبك المسجّل لدينا، مرفقة لك صورة البطاقة الرقمية الرسمية وبالتفاصيل التالية:',
   '',
   '{details}',
   '',
   '{closing}',
-  '',
-  'البطاقة الرقمية التفاعلية لطلبك (للحفظ والمشاركة):',
-  '{card_url}',
 ].join('\n');
 
 export function createDefaultCardSettings(): DigitalCardSettings {
@@ -87,7 +84,6 @@ export const WHATSAPP_TEMPLATE_VARIABLES: Array<{ token: string; label: string }
   { token: '{receipt_status}', label: 'حالة الاستلام' },
   { token: '{details}', label: 'تفاصيل الطلب الكاملة' },
   { token: '{closing}', label: 'الرسالة الختامية' },
-  { token: '{card_url}', label: 'رابط البطاقة الرقمية' },
 ];
 
 export function sanitizeHexColor(hex: string | undefined, fallback: string): string {
@@ -224,11 +220,6 @@ export function renderPreviewWhatsAppMessage(
   settings: DigitalCardSettings,
   previewCard: DigitalInquiryCard
 ): string {
-  const sampleUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/card/AbC9xYz123456789`
-      : '/card/AbC9xYz123456789';
-
   const primaryItem = previewCard.items[0];
   const detailsBlock = [
     `${primaryItem?.categoryLabel || 'معاملة إدارية'}:`,
@@ -250,16 +241,15 @@ export function renderPreviewWhatsAppMessage(
     '{count}': String(previewCard.totalRequests),
     '{details}': detailsBlock,
     '{closing}': previewCard.closingMessage,
-    '{card_url}': sampleUrl,
+    '{card_url}': '',
   };
 
-  let rendered = settings.whatsappTemplate || DEFAULT_WHATSAPP_CARD_TEMPLATE;
+  let rendered = (settings.whatsappTemplate || DEFAULT_WHATSAPP_CARD_TEMPLATE).replace(
+    /^.*البطاقة الرقمية التفاعلية لطلبك.*$/gm,
+    ''
+  );
   for (const [token, value] of Object.entries(replacements)) {
     rendered = rendered.split(token).join(value);
   }
-  rendered = rendered.replace(/\n{3,}/g, '\n\n').trim();
-  if (!rendered.includes(sampleUrl)) {
-    rendered = `${rendered}\n\nالبطاقة الرقمية التفاعلية لطلبك (للحفظ والمشاركة):\n${sampleUrl}`;
-  }
-  return rendered;
+  return rendered.replace(/\n{3,}/g, '\n\n').trim();
 }

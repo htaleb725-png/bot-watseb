@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.8.0",
+    "@napi-rs/canvas": "^1.2.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "@whiskeysockets/baileys": "^7.2.0",

@@ -51,14 +51,11 @@ const DEFAULT_CARD_FIELDS: DigitalCardFieldConfig[] = [
 
 export const DEFAULT_WHATSAPP_CARD_TEMPLATE = [
   'أهلاً وسهلاً بك أخي/أختي {name}، وياك مكتب النائب علا الناشي.',
-  'تم التحقق من طلبك المسجّل لدينا بالتفاصيل التالية:',
+  'تم التحقق من طلبك المسجّل لدينا، مرفقة لك صورة البطاقة الرقمية الرسمية وبالتفاصيل التالية:',
   '',
   '{details}',
   '',
   '{closing}',
-  '',
-  'البطاقة الرقمية التفاعلية لطلبك (للحفظ والمشاركة):',
-  '{card_url}',
 ].join('\n');
 
 export function createDefaultCardSettings(): DigitalCardSettings {
@@ -154,7 +151,12 @@ function sanitizeCardSettings(raw: Partial<DigitalCardSettings> | undefined): Di
     fields: sanitizedFields,
     whatsappTemplate:
       typeof raw.whatsappTemplate === 'string' && raw.whatsappTemplate.trim().length > 0
-        ? raw.whatsappTemplate.trim().slice(0, 1400)
+        ? raw.whatsappTemplate
+            .replace(/^.*البطاقة الرقمية التفاعلية لطلبك.*$/gm, '')
+            .replace(/\{card_url\}/g, '')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim()
+            .slice(0, 1400) || defaults.whatsappTemplate
         : defaults.whatsappTemplate,
   };
 }

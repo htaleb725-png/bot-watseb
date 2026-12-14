@@ -264,4 +264,5 @@ export interface SimulationResponse {
   responseMode?: 'instant_ram' | 'gemini_fast' | 'fallback';
   cardId?: string;
   cardUrl?: string;
+  cardImageDataUrl?: string;
 }
