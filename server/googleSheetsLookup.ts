@@ -879,7 +879,7 @@ export function clearSheetsCache(): void {
  * - Zero fuzzy, partial, or approximate matching.
  */
 function matchesSequentialName(row: IndexedIdentityRow, queryTokens: string[]): boolean {
-  if (queryTokens.length < 3 || row.nameTokens.length < queryTokens.length) {
+  if (queryTokens.length === 0 || row.nameTokens.length < queryTokens.length) {
     return false;
   }
 
@@ -892,18 +892,72 @@ function matchesSequentialName(row: IndexedIdentityRow, queryTokens: string[]): 
   return true;
 }
 
+function matchesTokenSubsetName(row: IndexedIdentityRow, queryTokens: string[]): boolean {
+  if (queryTokens.length === 0 || row.nameTokens.length === 0) {
+    return false;
+  }
+  if (queryTokens.length === 1 && queryTokens[0]!.length < 3) {
+    return false;
+  }
+  const rowSet = new Set(row.nameTokens);
+  for (const qt of queryTokens) {
+    if (!rowSet.has(qt)) return false;
+  }
+  return true;
+}
+
+function normalizeOutgoingReference(value: string): string {
+  return normalizeArabicText(value)
+    .replace(/[\s/\\\-_.،,:؛()]+/g, '')
+    .trim();
+}
+
+function matchesOutgoingNumber(outgoingValue: string, queryRef: string): boolean {
+  const normRow = normalizeOutgoingReference(outgoingValue);
+  const normQuery = normalizeOutgoingReference(queryRef);
+  if (!normRow || !normQuery || normQuery.length < 2) return false;
+  if (normRow === normQuery) return true;
+  // Compare pure numeric core if query is digits (e.g. "482" matches "482 / م.ن")
+  const rowDigits = outgoingValue.replace(/\D/g, '');
+  const queryDigits = queryRef.replace(/\D/g, '');
+  if (queryDigits.length >= 2 && rowDigits && rowDigits === queryDigits) {
+    return true;
+  }
+  return false;
+}
+
 interface PersonIdentityCluster {
   citizenIds: Set<string>;
   phones: Set<string>;
   canonicalNames: Set<string>;
-  fourthTokens: Set<string>;
+  positionTokens: [Set<string>, Set<string>, Set<string>, Set<string>];
   displayName: string;
   rows: IndexedIdentityRow[];
 }
 
+function setsHaveConflict(a: Set<string>, b: Set<string>): boolean {
+  if (a.size === 0 || b.size === 0) return false;
+  for (const val of a) {
+    if (b.has(val)) return false;
+  }
+  return true;
+}
+
 function clustersConflict(a: PersonIdentityCluster, b: PersonIdentityCluster): boolean {
   // Different non-empty ONA IDs -> strictly different people
-  if (a.citizenIds.size > 0 && b.citizenIds.size > 0) {
+  if (setsHaveConflict(a.citizenIds, b.citizenIds)) {
+    return true;
+  }
+
+  // Different 1st, 2nd, 3rd, or 4th name tokens -> strictly different people
+  for (let pos = 0; pos < 4; pos += 1) {
+    if (setsHaveConflict(a.positionTokens[pos]!, b.positionTokens[pos]!)) {
+      return true;
+    }
+  }
+
+  // Different phones with no shared ONA ID -> treat as different people
+  if (setsHaveConflict(a.phones, b.phones)) {
     let anySharedId = false;
     for (const id of a.citizenIds) {
       if (b.citizenIds.has(id)) {
@@ -912,39 +966,6 @@ function clustersConflict(a: PersonIdentityCluster, b: PersonIdentityCluster): b
       }
     }
     if (!anySharedId) return true;
-  }
-
-  // Different 4th name / surname tokens -> strictly different people
-  if (a.fourthTokens.size > 0 && b.fourthTokens.size > 0) {
-    let anySharedFourth = false;
-    for (const f of a.fourthTokens) {
-      if (b.fourthTokens.has(f)) {
-        anySharedFourth = true;
-        break;
-      }
-    }
-    if (!anySharedFourth) return true;
-  }
-
-  // Different phones with no shared ONA ID and no identical 4+ word name -> treat as different people
-  if (a.phones.size > 0 && b.phones.size > 0) {
-    let anySharedPhone = false;
-    for (const p of a.phones) {
-      if (b.phones.has(p)) {
-        anySharedPhone = true;
-        break;
-      }
-    }
-    if (!anySharedPhone) {
-      let anySharedId = false;
-      for (const id of a.citizenIds) {
-        if (b.citizenIds.has(id)) {
-          anySharedId = true;
-          break;
-        }
-      }
-      if (!anySharedId) return true;
-    }
   }
 
   return false;
@@ -963,15 +984,22 @@ function canMergeClusters(a: PersonIdentityCluster, b: PersonIdentityCluster): b
     if (b.phones.has(p)) return true;
   }
 
-  // Exact same full canonical name (with no conflicting ONA ID, 4th name, or phone)
+  // Exact same full canonical name (with no conflicting ONA ID, position token, or phone)
   for (const n of a.canonicalNames) {
     if (b.canonicalNames.has(n)) return true;
   }
 
-  // One cluster has 4th name and the other only has 3 words (no 4th name), and they share no conflicting ID/phone:
-  // Only merge if at least one shares ONA ID or phone (handled above), OR both have identical 3-word prefix AND neither has conflicting 4th name
+  // Same 3-word prefix where one record has a 4th name and the other omits it, with no conflicting ID/phone
+  const shareFirstThree =
+    a.positionTokens[0].size > 0 &&
+    b.positionTokens[0].size > 0 &&
+    a.positionTokens[1].size > 0 &&
+    b.positionTokens[1].size > 0 &&
+    a.positionTokens[2].size > 0 &&
+    b.positionTokens[2].size > 0;
   if (
-    (a.fourthTokens.size === 0 || b.fourthTokens.size === 0) &&
+    shareFirstThree &&
+    (a.positionTokens[3].size === 0 || b.positionTokens[3].size === 0) &&
     a.citizenIds.size === 0 &&
     b.citizenIds.size === 0 &&
     a.phones.size === 0 &&
@@ -990,7 +1018,12 @@ function partitionMatchedRowsIntoDistinctPersons(
     citizenIds: new Set(row.citizenId ? [row.citizenId] : []),
     phones: new Set(row.last10Phone ? [row.last10Phone] : []),
     canonicalNames: new Set(row.normName ? [row.normName] : []),
-    fourthTokens: new Set(row.nameTokens.length >= 4 && row.nameTokens[3] ? [row.nameTokens[3]] : []),
+    positionTokens: [
+      new Set(row.nameTokens[0] ? [row.nameTokens[0]] : []),
+      new Set(row.nameTokens[1] ? [row.nameTokens[1]] : []),
+      new Set(row.nameTokens[2] ? [row.nameTokens[2]] : []),
+      new Set(row.nameTokens[3] ? [row.nameTokens[3]] : []),
+    ],
     displayName: row.rawName,
     rows: [row],
   }));
@@ -1006,7 +1039,11 @@ function partitionMatchedRowsIntoDistinctPersons(
           for (const id of b.citizenIds) a.citizenIds.add(id);
           for (const p of b.phones) a.phones.add(p);
           for (const n of b.canonicalNames) a.canonicalNames.add(n);
-          for (const f of b.fourthTokens) a.fourthTokens.add(f);
+          for (let pos = 0; pos < 4; pos += 1) {
+            for (const tok of b.positionTokens[pos]!) {
+              a.positionTokens[pos]!.add(tok);
+            }
+          }
           if (b.displayName.length > a.displayName.length) {
             a.displayName = b.displayName;
           }
@@ -1117,6 +1154,7 @@ function searchRamIndexSync(
     senderPhone?: string;
     extraPhones?: string[];
     citizenIds?: string[];
+    outgoingNumberQuery?: string;
     nameQuery?: string;
   }
 ): CitizenLookupBundle {
@@ -1150,16 +1188,18 @@ function searchRamIndexSync(
     if (canonical) targetPhones.add(canonical);
   }
 
+  const outgoingQuery = params.outgoingNumberQuery?.trim() || '';
   const queryTokens = params.nameQuery ? splitCanonicalNameTokens(params.nameQuery) : [];
 
-  // Strict privacy guard: require Citizen ID, exact phone, or full triple name (3+ tokens)
-  if (targetIds.size === 0 && targetPhones.size === 0 && queryTokens.length < 3) {
+  const hasValidNameQuery =
+    queryTokens.length >= 2 || (queryTokens.length === 1 && queryTokens[0]!.length >= 3);
+
+  if (targetIds.size === 0 && targetPhones.size === 0 && !outgoingQuery && !hasValidNameQuery) {
     return emptyBundle();
   }
 
   // =========================================================================
-  // PRIORITY 1: STRICT CITIZEN ID (ONA-...) EXACT MATCH ONLY
-  // Never merges records belonging to other ONA IDs or other names.
+  // PRIORITY 1: CITIZEN ID (ONA-...) EXACT MATCH
   // =========================================================================
   if (targetIds.size > 0) {
     return collectRecordsForVerifiedMatcher(
@@ -1172,38 +1212,93 @@ function searchRamIndexSync(
   }
 
   // =========================================================================
-  // PRIORITY 2: STRICT 100% EXACT TRIPLE/FULL NAME MATCH (3+ WORDS ONLY)
+  // PRIORITY 1.5: TRANSACTION / OUTGOING NUMBER MATCH (e.g. رقم المعاملة / الصادر)
   // =========================================================================
-  if (queryTokens.length >= 3) {
-    const matchedRows: IndexedIdentityRow[] = [];
-    let directoryLabel: string | undefined;
-
-    for (const row of index.transactions) {
-      if (matchesSequentialName(row, queryTokens)) matchedRows.push(row);
-    }
-    for (const row of index.interviews) {
-      if (matchesSequentialName(row, queryTokens)) matchedRows.push(row);
-    }
-    for (const row of index.extraRows) {
-      if (matchesSequentialName(row, queryTokens)) matchedRows.push(row);
-    }
-    for (const row of index.directoryEntries) {
-      if (matchesSequentialName(row, queryTokens)) {
-        matchedRows.push(row);
-        directoryLabel = directoryLabel ?? row.sourceLabel;
+  if (outgoingQuery) {
+    const matchedTxRows = index.transactions.filter((row) =>
+      matchesOutgoingNumber(row.record.outgoingNumber, outgoingQuery)
+    );
+    if (matchedTxRows.length > 0) {
+      const clusters = partitionMatchedRowsIntoDistinctPersons(matchedTxRows);
+      if (clusters.length === 1) {
+        const single = clusters[0]!;
+        const matchedTxSet = new Set<IndexedIdentityRow>(matchedTxRows);
+        return collectRecordsForVerifiedMatcher(
+          index,
+          (row) =>
+            matchedTxSet.has(row) ||
+            Boolean(row.citizenId && single.citizenIds.has(row.citizenId)),
+          'citizen_id',
+          single.displayName || null,
+          single.citizenIds
+        );
       }
+      const matchedNames = Array.from(
+        new Set(clusters.map((c) => c.displayName.trim()).filter(Boolean))
+      ).slice(0, 6);
+      return {
+        configured: true,
+        citizenName: null,
+        citizenIds: [],
+        matchedBy: 'citizen_id',
+        transactions: [],
+        interviews: [],
+        extraRecords: [],
+        registeredInInquiriesOnly: false,
+        ambiguousMatch: true,
+        ambiguousPersonCount: clusters.length,
+        ambiguousQueryName: outgoingQuery,
+        ambiguousMatchedNames: matchedNames,
+        totalRequests: 0,
+        sheetsChecked: index.sheetsChecked,
+        warnings: index.warnings,
+      };
+    }
+  }
+
+  // =========================================================================
+  // PRIORITY 2: FULL OR PARTIAL NAME MATCH (PREFIX FIRST, THEN TOKEN SUBSET)
+  // =========================================================================
+  if (hasValidNameQuery) {
+    const collectMatchedRows = (matcher: (row: IndexedIdentityRow) => boolean) => {
+      const rows: IndexedIdentityRow[] = [];
+      let dirLabel: string | undefined;
+      for (const row of index.transactions) {
+        if (matcher(row)) rows.push(row);
+      }
+      for (const row of index.interviews) {
+        if (matcher(row)) rows.push(row);
+      }
+      for (const row of index.extraRows) {
+        if (matcher(row)) rows.push(row);
+      }
+      for (const row of index.directoryEntries) {
+        if (matcher(row)) {
+          rows.push(row);
+          dirLabel = dirLabel ?? row.sourceLabel;
+        }
+      }
+      return { rows, dirLabel };
+    };
+
+    let { rows: matchedRows, dirLabel: directoryLabel } = collectMatchedRows((row) =>
+      matchesSequentialName(row, queryTokens)
+    );
+
+    if (matchedRows.length === 0) {
+      const subsetRes = collectMatchedRows((row) => matchesTokenSubsetName(row, queryTokens));
+      matchedRows = subsetRes.rows;
+      directoryLabel = subsetRes.dirLabel;
     }
 
     if (matchedRows.length === 0) {
-      // If user also gave an explicit phone number alongside a misspelled name, fall through to exact phone search below;
-      // otherwise strictly return 0 matches (NEVER fall back to partial/loose name matching).
       if (targetPhones.size === 0) {
         return emptyBundle();
       }
     } else {
       let clusters = partitionMatchedRowsIntoDistinctPersons(matchedRows);
 
-      // If multiple distinct people share the same triple name, check if the citizen also provided a matching phone
+      // If multiple distinct people share the queried name, narrow down if citizen also gave a matching phone
       if (clusters.length > 1 && targetPhones.size > 0) {
         const phoneMatchedClusters = clusters.filter((cl) => {
           for (const p of targetPhones) {
@@ -1216,8 +1311,11 @@ function searchRamIndexSync(
         }
       }
 
-      // Multiple distinct people match this triple/partial name -> DO NOT mix or leak records! Ask for 4th name or phone.
+      // Multiple distinct people match -> return concise list of matched names so citizen can confirm!
       if (clusters.length > 1) {
+        const matchedNames = Array.from(
+          new Set(clusters.map((c) => c.displayName.trim()).filter(Boolean))
+        ).slice(0, 6);
         return {
           configured: true,
           citizenName: null,
@@ -1230,30 +1328,30 @@ function searchRamIndexSync(
           ambiguousMatch: true,
           ambiguousPersonCount: clusters.length,
           ambiguousQueryName: params.nameQuery?.trim() || queryTokens.join(' '),
+          ambiguousMatchedNames: matchedNames,
           totalRequests: 0,
           sheetsChecked: index.sheetsChecked,
           warnings: index.warnings,
         };
       }
 
-      // Exactly ONE verified citizen matched! Aggregate ONLY this citizen's records across sheets.
+      // Exactly ONE citizen matched! Aggregate ONLY this citizen's records across sheets.
       const single = clusters[0]!;
       const allowedIds = single.citizenIds;
       const allowedNames = single.canonicalNames;
-      const allowedFourthTokens = single.fourthTokens;
+      const singleRowSet = new Set<IndexedIdentityRow>(single.rows);
 
       const belongsToSingleCitizen = (row: IndexedIdentityRow): boolean => {
-        // Reject immediately if row has a DIFFERENT ONA ID or DIFFERENT 4th name
+        if (singleRowSet.has(row)) return true;
         if (row.citizenId && allowedIds.size > 0 && !allowedIds.has(row.citizenId)) {
           return false;
         }
-        if (
-          row.nameTokens.length >= 4 &&
-          row.nameTokens[3] &&
-          allowedFourthTokens.size > 0 &&
-          !allowedFourthTokens.has(row.nameTokens[3])
-        ) {
-          return false;
+        for (let pos = 0; pos < 4; pos += 1) {
+          const tok = row.nameTokens[pos];
+          const allowedPos = single.positionTokens[pos]!;
+          if (tok && allowedPos.size > 0 && !allowedPos.has(tok)) {
+            return false;
+          }
         }
         if (row.citizenId && allowedIds.has(row.citizenId)) {
           return true;
@@ -1261,7 +1359,7 @@ function searchRamIndexSync(
         if (row.normName && allowedNames.has(row.normName)) {
           return true;
         }
-        return matchesSequentialName(row, queryTokens);
+        return false;
       };
 
       return collectRecordsForVerifiedMatcher(
@@ -1351,6 +1449,7 @@ export async function lookupCitizenInGoogleSheets(params: {
   senderPhone?: string;
   extraPhones?: string[];
   citizenIds?: string[];
+  outgoingNumberQuery?: string;
   nameQuery?: string;
   configOverride?: GoogleSheetsConfig;
   bypassCache?: boolean;
@@ -1417,66 +1516,65 @@ export function formatAllowedCitizenReport(bundle: CitizenLookupBundle): string 
   }
 
   if (bundle.ambiguousMatch) {
+    const names = bundle.ambiguousMatchedNames ?? [];
+    if (names.length > 0) {
+      const list = names.map((n, i) => `${i + 1}. ${n}`).join('\n');
+      const moreNote =
+        (bundle.ambiguousPersonCount ?? names.length) > names.length ? '\nوأسماء أخرى متشابهة...' : '';
+      return `حياك الله، لقيت أكثر من اسم متشابه بالسجل:\n${list}${moreNote}\nتأكدلي من اسمك الرباعي أو نوع معاملتك حتى أعطيك حالتها فوراً.`;
+    }
     const queryLabel = bundle.ambiguousQueryName ? ` (${bundle.ambiguousQueryName})` : '';
-    return `أهلاً وسهلاً بك، وياك مكتب النائب علا الناشي في الناصرية.\nيوجد أكثر من سجل مطابق للاسم الثلاثي${queryLabel}، وحفاظاً على خصوصية بيانات المراجعين يُرجى تزويدنا بالاسم الرباعي الكامل أو رقم الهاتف المسجّل في الطلب (أو الرقم التعريفي ONA) لتأكيد السجل الخاص بك بدقة.`;
+    return `حياك الله، يوجد أكثر من اسم متشابه لـ${queryLabel} بالسجل، أكدلي اسمك الرباعي أو نوع معاملتك حتى أعطيك النتيجة بدقة.`;
   }
 
   if (bundle.totalRequests > 0) {
     const nameDisplay = bundle.citizenName || 'الكريم';
-    const requestWord = bundle.totalRequests === 1 ? 'طلب مسجّل' : 'طلبات مسجّلة';
-    const lines: string[] = [
-      `أهلاً وسهلاً بك أخي/أختي ${nameDisplay}، وياك مكتب النائب علا الناشي في الناصرية.`,
-      `لديك (${bundle.totalRequests}) ${requestWord} لدينا بالتفاصيل التالية:`,
-    ];
-
-    let index = 1;
+    const summaries: string[] = [];
 
     for (const tx of bundle.transactions) {
-      lines.push('');
-      lines.push(`${index}. معاملة إدارية:`);
-      lines.push(`• الاسم: ${tx.applicantName}`);
-      lines.push(`• الوزارة / الجهة: ${tx.ministry}`);
-      lines.push(`• نوع الطلب: ${tx.requestType}`);
-      if (tx.outgoingNumber || tx.outgoingDate) {
-        const outgoingText =
-          tx.outgoingNumber && tx.outgoingDate
-            ? `${tx.outgoingNumber} بتاريخ ${tx.outgoingDate}`
-            : tx.outgoingNumber || `بتاريخ ${tx.outgoingDate}`;
-        lines.push(`• رقم الصادر وتاريخه: ${outgoingText}`);
-      }
-      lines.push(`• حالة الإنجاز: ${tx.completionStatus}`);
-      lines.push(`• حالة الاستلام: ${tx.receiptStatus}`);
-      index += 1;
+      const outgoingPart =
+        tx.outgoingNumber && tx.outgoingDate
+          ? ` (صادر رقم ${tx.outgoingNumber} بتاريخ ${tx.outgoingDate})`
+          : tx.outgoingNumber
+            ? ` (صادر رقم ${tx.outgoingNumber})`
+            : '';
+      const receiptPart =
+        tx.receiptStatus && tx.receiptStatus !== 'غير محدد'
+          ? `، وحالة الاستلام: ${tx.receiptStatus}`
+          : '';
+      summaries.push(
+        `معاملتك (${tx.requestType} – ${tx.ministry})${outgoingPart} حالتها الحالية: ${tx.completionStatus}${receiptPart}.`
+      );
     }
 
     for (const iv of bundle.interviews) {
-      lines.push('');
-      lines.push(`${index}. مقابلة النائب:`);
-      lines.push(`• موضوع المقابلة: ${iv.subject}`);
       const schedule = iv.interviewTime
-        ? `${iv.interviewDate} - ${iv.interviewTime}`
+        ? `${iv.interviewDate} الساعة ${iv.interviewTime}`
         : iv.interviewDate;
-      lines.push(`• الموعد: ${schedule}`);
-      lines.push(`• الحالة: ${iv.status}`);
-      index += 1;
+      summaries.push(
+        `مقابلتك بخصوص (${iv.subject}) موعدها ${schedule} وحالتها الحالية: ${iv.status}.`
+      );
     }
 
     for (const ex of bundle.extraRecords) {
-      lines.push('');
-      lines.push(`${index}. ${ex.sectionLabel}:`);
-      for (const f of ex.fields) {
-        lines.push(`• ${f.label}: ${f.value}`);
-      }
-      index += 1;
+      const briefFields = ex.fields
+        .slice(0, 3)
+        .map((f) => `${f.label}: ${f.value}`)
+        .join('، ');
+      summaries.push(`طلبك في (${ex.sectionLabel}): ${briefFields}.`);
     }
 
-    lines.push('');
-    lines.push('بالخدمة دائماً، وأهلاً وسهلاً بك في مكتب النائب علا الناشي في الناصرية.');
-    return lines.join('\n');
+    if (summaries.length === 1) {
+      return `حياك الله أخي ${nameDisplay}، ${summaries[0]}`;
+    }
+
+    return `حياك الله أخي ${nameDisplay}، عندك (${summaries.length}) طلبات مسجّلة:\n${summaries
+      .map((s, i) => `${i + 1}. ${s}`)
+      .join('\n')}`;
   }
 
   if (bundle.registeredInInquiriesOnly && bundle.citizenName) {
-    return `أهلاً وسهلاً بك أخي/أختي ${bundle.citizenName}، وياك مكتب النائب علا الناشي في الناصرية.\nاسمك مسجّل لدينا في ${bundle.registeredSourceLabel || 'قسم الاستعلامات والمراجعين'}، ولا يوجد حالياً طلب مسجّل في قسم الإدارة والمعاملات أو قسم مقابلات النائب.`;
+    return `حياك الله أخي ${bundle.citizenName}، اسمك مسجّل لدينا في ${bundle.registeredSourceLabel || 'الاستعلامات'}، لكن ما ظهرت معاملة مسجّلة حالياً بقسم المعاملات أو المقابلات.`;
   }
 
   return '';

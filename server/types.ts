@@ -201,6 +201,7 @@ export interface CitizenLookupBundle {
   ambiguousMatch?: boolean;
   ambiguousPersonCount?: number;
   ambiguousQueryName?: string;
+  ambiguousMatchedNames?: string[];
   totalRequests: number;
   sheetsChecked: string[];
   warnings: string[];

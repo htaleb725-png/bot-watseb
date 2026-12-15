@@ -16,14 +16,8 @@ export const DEFAULT_CARD_FIELDS: DigitalCardFieldConfig[] = [
   { key: 'publicNote', label: 'ملاحظات عامة للمراجع', visible: false },
 ];
 
-export const DEFAULT_WHATSAPP_CARD_TEMPLATE = [
-  'أهلاً وسهلاً بك أخي/أختي {name}، وياك مكتب النائب علا الناشي في الناصرية.',
-  'تم التحقق من طلبك المسجّل لدينا، ومرفقة لك صورة البطاقة الرقمية الرسمية بالتفاصيل التالية:',
-  '',
-  '{details}',
-  '',
-  '{closing}',
-].join('\n');
+export const DEFAULT_WHATSAPP_CARD_TEMPLATE =
+  'حياك الله أخي {name}، معاملتك ({type} – {ministry}) حالتها الحالية: {status}، وحالة الاستلام: {receipt_status}.';
 
 export function createDefaultCardSettings(): DigitalCardSettings {
   return {
