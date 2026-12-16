@@ -504,11 +504,15 @@ async function buildRamIndexForConfig(cfg: GoogleSheetsConfig): Promise<RamSheet
   const sheetsChecked: string[] = [];
   const sheetRowCounts: Record<string, number> = {};
 
-  // Social welfare (الرعاية الاجتماعية) is strictly NOT linked in this system
+  // Social welfare & full-time caregiver (الرعاية الاجتماعية والمعين المتفرغ) are strictly NOT linked in this system
   const enabledExtraSheets = (cfg.extraSheets ?? []).filter((s) => {
     if (!s.enabled || s.sheetName.trim().length === 0) return false;
     const normSheet = normalizeArabicText(`${s.sheetName} ${s.sectionLabel ?? ''}`);
-    if (normSheet.includes('رعايه') || normSheet.includes('حمايه اجتماعيه')) {
+    if (
+      normSheet.includes('رعايه') ||
+      normSheet.includes('حمايه اجتماعيه') ||
+      normSheet.includes('معين')
+    ) {
       return false;
     }
     return true;
@@ -1148,6 +1152,113 @@ function collectRecordsForVerifiedMatcher(
   };
 }
 
+function extractHintTokens(hint: string): string[] {
+  const norm = normalizeArabicText(hint);
+  if (!norm) return [];
+  const STOP = new Set([
+    'في',
+    'من',
+    'الى',
+    'عن',
+    'على',
+    'طلب',
+    'معامله',
+    'معاملتي',
+    'طلبي',
+    'وزاره',
+    'مديريه',
+    'دائره',
+    'قسم',
+    'هيئه',
+    'مكتب',
+    'بخصوص',
+    'موضوع',
+    'نوع',
+    'جهه',
+    'الجهه',
+    'الوزاره',
+  ]);
+  return norm
+    .split(' ')
+    .map((t) => (t.startsWith('ال') && t.length >= 4 ? t.slice(2) : t))
+    .filter((t) => t.length >= 2 && !STOP.has(t));
+}
+
+function clusterMatchesFieldHint(
+  cluster: PersonIdentityCluster,
+  hint: string,
+  field: 'requestType' | 'ministry' | 'any'
+): boolean {
+  const hintTokens = extractHintTokens(hint);
+  if (hintTokens.length === 0) return false;
+
+  const corpusParts: string[] = [];
+  for (const row of cluster.rows) {
+    const maybeTx = row as Partial<IndexedTransaction>;
+    if (maybeTx.record && 'requestType' in maybeTx.record) {
+      if (field === 'requestType' || field === 'any') corpusParts.push(maybeTx.record.requestType);
+      if (field === 'ministry' || field === 'any') corpusParts.push(maybeTx.record.ministry);
+    }
+    const maybeIv = row as Partial<IndexedInterview>;
+    if (maybeIv.record && 'subject' in maybeIv.record) {
+      if (field === 'requestType' || field === 'any') corpusParts.push(maybeIv.record.subject);
+    }
+    const maybeEx = row as Partial<IndexedExtraRow>;
+    if (maybeEx.record && 'fields' in maybeEx.record) {
+      corpusParts.push(maybeEx.record.sectionLabel);
+      for (const f of maybeEx.record.fields) {
+        corpusParts.push(f.value);
+      }
+    }
+  }
+
+  const corpusNorm = normalizeArabicText(corpusParts.join(' '));
+  if (!corpusNorm) return false;
+
+  return hintTokens.some((tok) => corpusNorm.includes(tok));
+}
+
+function narrowAmbiguousClusters(
+  clusters: PersonIdentityCluster[],
+  targetPhones: Set<string>,
+  requestTypeHint?: string,
+  ministryHint?: string
+): PersonIdentityCluster[] {
+  let current = clusters;
+
+  if (current.length > 1 && targetPhones.size > 0) {
+    const phoneMatched = current.filter((cl) => {
+      for (const p of targetPhones) {
+        if (cl.phones.has(p)) return true;
+      }
+      return false;
+    });
+    if (phoneMatched.length > 0) {
+      current = phoneMatched;
+    }
+  }
+
+  if (current.length > 1 && ministryHint?.trim()) {
+    const ministryMatched = current.filter((cl) =>
+      clusterMatchesFieldHint(cl, ministryHint, 'ministry')
+    );
+    if (ministryMatched.length > 0) {
+      current = ministryMatched;
+    }
+  }
+
+  if (current.length > 1 && requestTypeHint?.trim()) {
+    const typeMatched = current.filter((cl) =>
+      clusterMatchesFieldHint(cl, requestTypeHint, 'requestType')
+    );
+    if (typeMatched.length > 0) {
+      current = typeMatched;
+    }
+  }
+
+  return current;
+}
+
 function searchRamIndexSync(
   index: RamSheetsIndex,
   params: {
@@ -1156,6 +1267,8 @@ function searchRamIndexSync(
     citizenIds?: string[];
     outgoingNumberQuery?: string;
     nameQuery?: string;
+    requestTypeHint?: string;
+    ministryHint?: string;
   }
 ): CitizenLookupBundle {
   const emptyBundle = (): CitizenLookupBundle => ({
@@ -1219,23 +1332,29 @@ function searchRamIndexSync(
       matchesOutgoingNumber(row.record.outgoingNumber, outgoingQuery)
     );
     if (matchedTxRows.length > 0) {
-      const clusters = partitionMatchedRowsIntoDistinctPersons(matchedTxRows);
+      let clusters = partitionMatchedRowsIntoDistinctPersons(matchedTxRows);
+      if (clusters.length > 1) {
+        clusters = narrowAmbiguousClusters(
+          clusters,
+          targetPhones,
+          params.requestTypeHint,
+          params.ministryHint
+        );
+      }
       if (clusters.length === 1) {
         const single = clusters[0]!;
-        const matchedTxSet = new Set<IndexedIdentityRow>(matchedTxRows);
+        const singleRowSet = new Set<IndexedIdentityRow>(single.rows);
         return collectRecordsForVerifiedMatcher(
           index,
           (row) =>
-            matchedTxSet.has(row) ||
+            singleRowSet.has(row) ||
             Boolean(row.citizenId && single.citizenIds.has(row.citizenId)),
           'citizen_id',
           single.displayName || null,
           single.citizenIds
         );
       }
-      const matchedNames = Array.from(
-        new Set(clusters.map((c) => c.displayName.trim()).filter(Boolean))
-      ).slice(0, 6);
+      // Strict privacy: NEVER disclose any matching names when ambiguous
       return {
         configured: true,
         citizenName: null,
@@ -1248,7 +1367,6 @@ function searchRamIndexSync(
         ambiguousMatch: true,
         ambiguousPersonCount: clusters.length,
         ambiguousQueryName: outgoingQuery,
-        ambiguousMatchedNames: matchedNames,
         totalRequests: 0,
         sheetsChecked: index.sheetsChecked,
         warnings: index.warnings,
@@ -1298,24 +1416,18 @@ function searchRamIndexSync(
     } else {
       let clusters = partitionMatchedRowsIntoDistinctPersons(matchedRows);
 
-      // If multiple distinct people share the queried name, narrow down if citizen also gave a matching phone
-      if (clusters.length > 1 && targetPhones.size > 0) {
-        const phoneMatchedClusters = clusters.filter((cl) => {
-          for (const p of targetPhones) {
-            if (cl.phones.has(p)) return true;
-          }
-          return false;
-        });
-        if (phoneMatchedClusters.length === 1) {
-          clusters = phoneMatchedClusters;
-        }
+      // If multiple distinct people share the queried name, narrow down ONLY using verified hints (phone / ministry / request type)
+      if (clusters.length > 1) {
+        clusters = narrowAmbiguousClusters(
+          clusters,
+          targetPhones,
+          params.requestTypeHint,
+          params.ministryHint
+        );
       }
 
-      // Multiple distinct people match -> return concise list of matched names so citizen can confirm!
+      // STRICT PRIVACY: Multiple distinct people still match -> NEVER list similar names or expose any other citizen's data!
       if (clusters.length > 1) {
-        const matchedNames = Array.from(
-          new Set(clusters.map((c) => c.displayName.trim()).filter(Boolean))
-        ).slice(0, 6);
         return {
           configured: true,
           citizenName: null,
@@ -1328,7 +1440,6 @@ function searchRamIndexSync(
           ambiguousMatch: true,
           ambiguousPersonCount: clusters.length,
           ambiguousQueryName: params.nameQuery?.trim() || queryTokens.join(' '),
-          ambiguousMatchedNames: matchedNames,
           totalRequests: 0,
           sheetsChecked: index.sheetsChecked,
           warnings: index.warnings,
@@ -1451,6 +1562,8 @@ export async function lookupCitizenInGoogleSheets(params: {
   citizenIds?: string[];
   outgoingNumberQuery?: string;
   nameQuery?: string;
+  requestTypeHint?: string;
+  ministryHint?: string;
   configOverride?: GoogleSheetsConfig;
   bypassCache?: boolean;
 }): Promise<CitizenLookupBundle> {
@@ -1516,15 +1629,8 @@ export function formatAllowedCitizenReport(bundle: CitizenLookupBundle): string 
   }
 
   if (bundle.ambiguousMatch) {
-    const names = bundle.ambiguousMatchedNames ?? [];
-    if (names.length > 0) {
-      const list = names.map((n, i) => `${i + 1}. ${n}`).join('\n');
-      const moreNote =
-        (bundle.ambiguousPersonCount ?? names.length) > names.length ? '\nوأسماء أخرى متشابهة...' : '';
-      return `حياك الله، لقيت أكثر من اسم متشابه بالسجل:\n${list}${moreNote}\nتأكدلي من اسمك الرباعي أو نوع معاملتك حتى أعطيك حالتها فوراً.`;
-    }
-    const queryLabel = bundle.ambiguousQueryName ? ` (${bundle.ambiguousQueryName})` : '';
-    return `حياك الله، يوجد أكثر من اسم متشابه لـ${queryLabel} بالسجل، أكدلي اسمك الرباعي أو نوع معاملتك حتى أعطيك النتيجة بدقة.`;
+    // STRICT PRIVACY: NEVER display any similar names or other citizens' information!
+    return 'حياك الله، لوجود أسماء متشابهة بالسجل وحفاظاً على خصوصية المعاملات، ياريت تزودني بالاسم الرباعي الكامل، ونوع المعاملة، والجهة/الوزارة (أو رقم الهاتف) حتى أتأكد من هويتك بدقة 100% وأعطيك النتيجة فوراً.';
   }
 
   if (bundle.totalRequests > 0) {

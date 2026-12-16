@@ -30,6 +30,11 @@ interface ConversationMemory {
   // Set when the citizen sent ONLY their name without clarifying whether it is an official request/transaction or welfare/caregiver
   pendingBareName?: string;
   pendingBareNameUntil?: number;
+  // Set when a lookup hit multiple similar names (strict privacy: no names disclosed) and we asked for 4th name + type + ministry/phone
+  pendingDisambiguationName?: string;
+  pendingDisambiguationUntil?: number;
+  // Tracks consecutive not-found attempts so 1st attempt asks to verify name/type and 2nd attempt guides to office visit
+  notFoundCount?: number;
 }
 
 interface StructuredGeminiOutput {
@@ -42,6 +47,8 @@ interface StructuredGeminiOutput {
   extractedName: string;
   extractedCitizenId: string;
   extractedPhone: string;
+  extractedRequestType: string;
+  extractedMinistry: string;
   transcript: string;
   reply: string;
 }
@@ -62,9 +69,10 @@ const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 
 const conversationCache = new Map<string, ConversationMemory>();
 const MEMORY_TTL_MS = 30 * 60 * 1000;
-const AWAITING_NAME_TTL_MS = 5 * 60 * 1000;
+const AWAITING_NAME_TTL_MS = 8 * 60 * 1000;
 const PENDING_BARE_NAME_TTL_MS = 10 * 60 * 1000;
-const MAX_TURNS = 8;
+const PENDING_DISAMBIGUATION_TTL_MS = 10 * 60 * 1000;
+const MAX_TURNS = 12;
 const GEMINI_TEXT_TIMEOUT_MS = 9000;
 const GEMINI_AUDIO_TIMEOUT_MS = 14000;
 const MAX_GEMINI_ATTEMPTS = 2;
@@ -168,6 +176,62 @@ function setPendingBareName(chatId: string, name: string | null): void {
       pendingBareNameUntil: Date.now() + PENDING_BARE_NAME_TTL_MS,
     });
   }
+}
+
+function getPendingDisambiguationName(chatId: string): string | null {
+  const mem = conversationCache.get(chatId);
+  if (
+    mem?.pendingDisambiguationName &&
+    mem.pendingDisambiguationUntil &&
+    mem.pendingDisambiguationUntil > Date.now()
+  ) {
+    return mem.pendingDisambiguationName;
+  }
+  return null;
+}
+
+function setPendingDisambiguationName(chatId: string, name: string | null): void {
+  const trimmed = name?.trim() || '';
+  const existing = conversationCache.get(chatId);
+  if (existing) {
+    existing.pendingDisambiguationName = trimmed || undefined;
+    existing.pendingDisambiguationUntil = trimmed
+      ? Date.now() + PENDING_DISAMBIGUATION_TTL_MS
+      : undefined;
+    existing.updatedAt = Date.now();
+  } else if (trimmed) {
+    conversationCache.set(chatId, {
+      turns: [],
+      updatedAt: Date.now(),
+      pendingDisambiguationName: trimmed,
+      pendingDisambiguationUntil: Date.now() + PENDING_DISAMBIGUATION_TTL_MS,
+    });
+  }
+}
+
+function getNotFoundCount(chatId: string): number {
+  return conversationCache.get(chatId)?.notFoundCount ?? 0;
+}
+
+function setNotFoundCount(chatId: string, count: number): void {
+  const existing = conversationCache.get(chatId);
+  if (existing) {
+    existing.notFoundCount = count;
+    existing.updatedAt = Date.now();
+  } else if (count > 0) {
+    conversationCache.set(chatId, {
+      turns: [],
+      updatedAt: Date.now(),
+      notFoundCount: count,
+    });
+  }
+}
+
+function clearLookupFlowState(chatId: string): void {
+  setAwaitingTransactionName(chatId, false);
+  setPendingBareName(chatId, null);
+  setPendingDisambiguationName(chatId, null);
+  setNotFoundCount(chatId, 0);
 }
 
 function getOfficeAddress(config: AppConfig): string {
@@ -785,6 +849,155 @@ function extractNameAfterExplicitCue(rawMessage: string): string {
   return sanitizeExtractedName(match[1]);
 }
 
+/**
+ * Golden Rule helper: detects pure gratitude, prayers, or warm Iraqi compliments
+ * ("جزاك الله خير", "مشكور", "حبيبي الغالي", "رحم الله والديك", "يعطيك العافية")
+ * so they NEVER trigger a sheet search or bare-name prompt.
+ */
+function isGratitudeOrComplimentOnly(rawText: string): boolean {
+  if (/\d/.test(rawText) || rawText.includes('؟') || rawText.includes('?')) {
+    return false;
+  }
+  if (
+    hasExplicitTransactionRequest(rawText) ||
+    isSocialWelfareInquiry(rawText) ||
+    extractNameAfterExplicitCue(rawText)
+  ) {
+    return false;
+  }
+
+  const norm = normalizeArabicText(rawText);
+  if (!norm) return false;
+  const tokens = norm.split(' ').filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 8) return false;
+
+  const GRATITUDE_WORDS = new Set([
+    'شكرا',
+    'جزيلا',
+    'مشكور',
+    'مشكورين',
+    'تسلم',
+    'يسلمك',
+    'يسلمكم',
+    'تسلمون',
+    'بارك',
+    'الله',
+    'بك',
+    'بيك',
+    'بيكم',
+    'فيك',
+    'فيكم',
+    'جزاك',
+    'جزاكم',
+    'خير',
+    'خيرا',
+    'الخير',
+    'رحم',
+    'يرحم',
+    'والديك',
+    'والديكم',
+    'يعطيك',
+    'يعطيكم',
+    'العافيه',
+    'عافيه',
+    'قواك',
+    'قواكم',
+    'يحفظك',
+    'يحفظكم',
+    'يوفقك',
+    'يوفقكم',
+    'عاشت',
+    'ايدك',
+    'ايدكم',
+    'يدك',
+    'ممنون',
+    'ممنونك',
+    'ممنونين',
+    'ما',
+    'قصرت',
+    'قصرتوا',
+    'ماقصرت',
+    'حبيبي',
+    'حبيب',
+    'قلبي',
+    'كلبي',
+    'الغالي',
+    'الغالين',
+    'غالي',
+    'ورده',
+    'الورد',
+    'تاج',
+    'راسي',
+    'فدوه',
+    'لكلبك',
+    'لقلبك',
+    'عيني',
+    'عمري',
+    'اخي',
+    'اخوي',
+    'خويه',
+    'استاذ',
+    'استاذنا',
+    'شيخنا',
+    'الطيب',
+    'الطيبين',
+    'حياك',
+    'حياكم',
+    'يا',
+    'ربي',
+    'كلك',
+    'ذوق',
+    'تمام',
+    'اوكي',
+    'ماشي',
+    'عفوا',
+    'العفو',
+  ]);
+
+  let matched = 0;
+  for (const t of tokens) {
+    if (GRATITUDE_WORDS.has(t)) matched += 1;
+  }
+  return matched === tokens.length;
+}
+
+/**
+ * Golden Rule helper: detects general/procedural questions, explanations, or conversational references
+ * ("أريد أستفسر", "هذا", "نفسه", "أي هم", "عندي بديل", "وين أقدم", "شلون أرفع معاملة نقل", "شنو اسمك")
+ * so they go to the smart AI consultant instead of falsely searching the sheet for non-name words.
+ */
+function isProceduralOrGeneralNonNameMessage(rawText: string): boolean {
+  const norm = normalizeArabicText(rawText);
+  if (!norm) return false;
+
+  // Short contextual references ("هذا", "نفسه", "أي هم", "نعم", "لا")
+  if (
+    /^(هذا|هذه|نفسه|نفسها|اي هم|هم|اي|نعم|لا|كلا|تمام|اوكي|ماشي|شنو|ها|شلون|وين)$/.test(norm)
+  ) {
+    return true;
+  }
+
+  // Questions about bot/clerk identity or general office/procedural advice
+  if (
+    /\b(شنو اسمك|شسمك|منو انت|منو وياي|عندي بديل|بديل|وين اقدم|شلون اقدم|شلون ارفع|كيف اقدم|كيفيه|كيف|شلون انقل|نقل بين المحافظات|وين دائره|اين دائره|مستمسكات|شروط|اجراءات|اريد اقدم|اريد استفسر|عندي سؤال|عندي استفسار|ممكن استفسار|ممكن سؤال)\b/.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+
+  // Question marks without an explicit "اسمي ..." or citizen ID usually signal a general question
+  if (
+    (rawText.includes('؟') || rawText.includes('?')) &&
+    !hasExplicitTransactionRequest(rawText) &&
+    !extractNameAfterExplicitCue(rawText)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function isPureNameReplyCandidate(rawMessage: string): string {
   if (/\d/.test(rawMessage) || rawMessage.includes('؟') || rawMessage.includes('?')) {
     return '';
@@ -797,10 +1010,10 @@ function isPureNameReplyCandidate(rawMessage: string): string {
   const words = cleaned.split(' ').filter((w) => w.length >= 2);
   if (words.length < 1 || words.length > 6) return '';
 
-  // Reject if it contains common question, greeting, gratitude, acknowledgment, welfare, or office words
+  // Golden Rule: reject any question, greeting, gratitude, compliment, reference, procedural, welfare, or office word
   const norm = normalizeArabicText(cleaned);
   if (
-    /\b(وين|متى|شوكت|ليش|شلون|شلونكم|شلونك|شخباركم|بيش|شكد|كم|هل|اريد|ممكن|اكدر|دوام|عنوان|مكان|موقع|رعايه|معين|معاق|اعاقه|مستمسكات|النائب|الحجيه|علا|الناشي|شكرا|مشكور|تسلم|يسلمك|بارك|جزاك|جزاكم|رحم|الله|يحفظك|يحفظكم|يوفقكم|يعافيكم|يعطيكم|قواكم|العافيه|عافيه|عاشت|ايدك|حياك|حياكم|تفضل|هلو|هلا|مرحبا|السلام|عليكم|صباح|مساء|الخير|النور|والديك|والديكم|ممنون|ماقصرت|قصرت|تمام|اوكي|ماشي|حاضر|طيب|زين|نعم|كلا|بس|يعني|اليوم|باجر|الصبح|الظهر|مساعده|محتاج|عندي|سؤال|استفسار|موضوع|شكوى|شكوه|مناشده|مشكله|مكتب|طلب|طلبي|معامله|معاملتي|موجوده|موجود|تفتحون|تعزلون|مفتوح|مغلق|اجيكم|اراجع|مراجعه|عفوا|العفو|اسف|اعتذر|ربي|خير|بخير|شاء)\b/.test(
+    /\b(وين|اين|متى|شوكت|ليش|شلون|شلونكم|شلونك|شخباركم|شنو|شسمك|اسمك|منو|انت|بيش|شكد|كم|هل|كيف|كيفيه|اريد|ممكن|اكدر|اقدر|دوام|عنوان|مكان|موقع|رعايه|معين|معاق|اعاقه|مستمسكات|شروط|اجراءات|النائب|الحجيه|علا|الناشي|شكرا|مشكور|مشكورين|تسلم|يسلمك|يسلمكم|بارك|جزاك|جزاكم|رحم|يرحم|الله|يحفظك|يحفظكم|يوفقك|يوفقكم|يعافيكم|يعطيك|يعطيكم|قواك|قواكم|العافيه|عافيه|عاشت|ايدك|ايدكم|حياك|حياكم|تفضل|هلو|هلا|مرحبا|السلام|عليكم|صباح|مساء|الخير|النور|والديك|والديكم|ممنون|ممنونك|ماقصرت|قصرت|حبيبي|حبيب|الغالي|الغالين|غالي|ورده|الورد|تاج|راسي|فدوه|قلبي|كلبي|عمري|عيني|تمام|اوكي|ماشي|حاضر|طيب|زين|نعم|كلا|بس|يعني|اليوم|باجر|الصبح|الظهر|مساعده|محتاج|عندي|عندكم|عدكم|سؤال|استفسار|استفسر|توضيح|موضوع|شكوى|شكوه|مناشده|مشكله|مكتب|طلب|طلبي|معامله|معاملتي|بديل|اقدم|ارفع|رفع|تقديم|نقل|تعيين|تنسيب|كتاب|دائره|وزاره|مديريه|محافظه|محافظات|بين|هذا|هذه|نفسه|نفسها|هم|اي|موجوده|موجود|تفتحون|تعزلون|مفتوح|مغلق|اجيكم|اراجع|مراجعه|عفوا|العفو|اسف|اعتذر|ربي|خير|بخير|شاء|اخي|اخوي|خويه|اختي|استاذ|استاذنا|شيخنا|حجي)\b/.test(
       norm
     )
   ) {
@@ -860,20 +1073,69 @@ function enforceOfficePersonaSanitizer(text: string, _config: AppConfig): string
     .trim();
 }
 
-// --- Short, Direct, Natural Iraqi Human Clerk Replies ---
+// --- Varied, Natural Iraqi Human Consultant & First Inquiry Clerk Replies ---
 
-function buildWelcomeReply(_config: AppConfig, rawMessage = ''): string {
+function pickNaturalVariant(chatId: string, variants: string[]): string {
+  const turnCount = conversationCache.get(chatId)?.turns.length ?? 0;
+  let hash = turnCount;
+  for (let i = 0; i < chatId.length; i += 1) {
+    hash = (hash * 31 + chatId.charCodeAt(i)) >>> 0;
+  }
+  return variants[hash % variants.length]!;
+}
+
+function buildWelcomeReply(_config: AppConfig, rawMessage = '', chatId = ''): string {
   const norm = normalizeArabicText(rawMessage);
   if (norm.includes('سلام') || norm.includes('السلام')) {
-    return 'وعليكم السلام، أهلاً بك، تفضل شلون نكدر نخدمك؟';
+    return pickNaturalVariant(chatId || rawMessage, [
+      'وعليكم السلام ورحمة الله، حياك الله أخي، تفضل بشنو نكدر نخدمك؟',
+      'وعليكم السلام وأهلاً وسهلاً بك، تفضل شلون نكدر نساعدك اليوم؟',
+      'وعليكم السلام، يا هلا بك بمكتب النائب علا الناشي في الناصرية، تفضل أمرني؟',
+    ]);
   }
   if (norm.includes('صباح')) {
-    return 'صباح النور، أهلاً بك، تفضل شلون نكدر نخدمك؟';
+    return pickNaturalVariant(chatId || rawMessage, [
+      'صباح النور والسرور، حياك الله، تفضل بشنو نكدر نخدمك؟',
+      'صباح الخيرات، أهلاً بك، تفضل شلون نكدر نساعدك؟',
+    ]);
   }
   if (norm.includes('مساء')) {
-    return 'مساء النور، أهلاً بك، تفضل شلون نكدر نخدمك؟';
+    return pickNaturalVariant(chatId || rawMessage, [
+      'مساء النور والورد، حياك الله، تفضل بشنو نكدر نخدمك؟',
+      'مساء الخيرات، أهلاً بك، تفضل أمرني؟',
+    ]);
   }
-  return 'أهلاً بك، تفضل شلون نكدر نخدمك؟';
+  return pickNaturalVariant(chatId || rawMessage, [
+    'أهلاً وسهلاً بك، حياك الله، تفضل شلون نكدر نخدمك؟',
+    'يا هلا بك، تفضل بشنو نكدر نساعدك اليوم؟',
+  ]);
+}
+
+function buildGratitudeReply(rawMessage = '', chatId = ''): string {
+  const norm = normalizeArabicText(rawMessage);
+  if (norm.includes('والديك')) {
+    return pickNaturalVariant(chatId || rawMessage, [
+      'يرحم والديك وبارك الله بك، بالخدمة بأي وقت أخي.',
+      'والديك بالجنة يا رب، حاضرين وبخدمتك دائماً.',
+    ]);
+  }
+  if (norm.includes('يعطيك') || norm.includes('عافيه') || norm.includes('العافيه')) {
+    return pickNaturalVariant(chatId || rawMessage, [
+      'الله يعافيك ويحفظك أخي، بالخدمة دائماً.',
+      'الله يعافي قلبك، حاضرين بأي وقت تحتاجنا بيه.',
+    ]);
+  }
+  if (norm.includes('حبيبي') || norm.includes('الغالي') || norm.includes('غالي')) {
+    return pickNaturalVariant(chatId || rawMessage, [
+      'حبيبي الله يحفظك ويبارك بك، تفضل إذا عندك أي استفسار حاضرين.',
+      'على راسي الله يسلمك، بالخدمة بأي وقت أخي.',
+    ]);
+  }
+  return pickNaturalVariant(chatId || rawMessage, [
+    'وإياكم يا رب، بارك الله بك وبالخدمة دائماً.',
+    'العفو أخي، واجبنا وحاضرين بأي وقت تحتاجنا بيه.',
+    'الله يحفظك ويسلمك، أهلاً بك دائماً.',
+  ]);
 }
 
 function buildOtherOfficeRedirectReply(
@@ -886,56 +1148,104 @@ function buildOtherOfficeRedirectReply(
       ? 'في مكتب آخر خارج الناصرية'
       : `في ${targetOffice}`;
 
-  return `أهلاً بك، المعاملات المقدَّمة ${targetClause} متابعتها تكون لدى ${targetOffice} مباشرةً لأن السجل عندي هنا يخص مكتب الناصرية فقط.`;
+  return `أهلاً بك، المعاملات المقدَّمة ${targetClause} متابعتها تكون لدى ${targetOffice} مباشرةً لأن السجل هنا يخص مكتب الناصرية فقط.`;
 }
 
-function buildAskTripleNameReply(_config: AppConfig, _gaveIncompleteName = false): string {
-  return 'تأمر أمر، اكتبلي اسمك الثلاثي أو الرباعي (أو رقم المعاملة) حتى أشيكلك إياها فوراً.';
+function buildAskTripleNameReply(_config: AppConfig, _gaveIncompleteName = false, chatId = ''): string {
+  return pickNaturalVariant(chatId, [
+    'تأمر أمر، اكتبلي اسمك الثلاثي أو الرباعي (أو رقم المعاملة) حتى أشيكلك إياها فوراً.',
+    'حاضر أخي، زودني باسمك الكامل أو رقم المعاملة حتى أبحثلك عنها بالسجل.',
+  ]);
 }
 
 function buildBareNameClarificationReply(): string {
   return 'حياك الله، استفسارك عن طلب/معاملة رسمية لو رعاية ومعين؟';
 }
 
-function buildNotFoundTripleNameReply(queryDesc: string, _config: AppConfig): string {
+function buildNotFoundTripleNameReply(
+  queryDesc: string,
+  config: AppConfig,
+  attemptNumber = 1,
+  chatId = ''
+): string {
   const namePart = queryDesc && queryDesc !== 'المذكور' ? ` (${queryDesc})` : '';
-  return `حياك الله، بحثت بالاسم${namePart} وما ظهر عندي بالسجل الحالي، تأكدلي من الاسم الرباعي أو نوع المعاملة، وإذا تحب نراجعها بشكل أدق تفضل للمكتب بحي الشموخ من 8 الصبح للـ 12 الظهر.`;
-}
-
-function buildPhoneNotFoundReply(phoneDisplay: string, _config: AppConfig): string {
-  const formattedPhone = phoneDisplay.startsWith('7') ? `0${phoneDisplay}` : phoneDisplay;
-  return `حياك الله، بحثت بالرقم (${formattedPhone}) وما ظهر عندي بالسجل الحالي، تأكدلي من الاسم الرباعي أو نوع المعاملة، وإذا تحب نراجعها بشكل أدق تفضل للمكتب بحي الشموخ من 8 الصبح للـ 12 الظهر.`;
-}
-
-function buildSocialWelfareReply(config: AppConfig): string {
   const address = getOfficeAddress(config);
   const hours = getOfficeHours(config);
-  return `حياك الله، معاملات الرعاية الاجتماعية والمعين المتفرغ غير مسجلة وغير متوفرة حالياً في النظام الإلكتروني، ياريت تراجع المكتب مباشرة في ${address} (${hours}).`;
+
+  // First attempt: gently ask citizen to double-check full 4-part name or transaction type before suggesting an office visit
+  if (attemptNumber <= 1) {
+    return pickNaturalVariant(chatId || queryDesc, [
+      `حياك الله، شيكت السجل بالاسم${namePart} وما ظهر عندي حالياً. ياريت تتأكدلي من كتابة الاسم الرباعي الكامل بشكل دقيق أو تذكرلي نوع المعاملة حتى أعيد البحث لك.`,
+      `أهلاً بك، للأسف ما لقيت سجل مطابق للاسم${namePart} حالياً. إذا ممكن تزودني بالاسم الرباعي الصحيح أو نوع المعاملة والجهة حتى أتأكدلك مرة ثانية.`,
+    ]);
+  }
+
+  // Subsequent attempt after confirming name -> politely direct to in-person office visit
+  return pickNaturalVariant(`${chatId}-${attemptNumber}`, [
+    `حياك الله، تأكدت مرة ثانية بالاسم${namePart} وما ظهر عندي بالنظام الإلكتروني حالياً. الأفضل تراجعنا للمكتب مباشرة في ${address} (${hours}) حتى نراجعها لك بشكل أدق من السجلات الورقية.`,
+    `عذراً أخي، بعد إعادة التدقيق بالاسم${namePart} ما ظهر قيد إلكتروني مطابق حالياً؛ ياريت تتفضل لمقر المكتب في ${address} (${hours}) لمتابعة معاملتك بشكل مباشر.`,
+  ]);
 }
 
-function buildPoliteOfficeGuidanceReply(_config: AppConfig): string {
-  return 'حياك الله، وضحلي سؤالك أو اكتبلي اسمك ونوع استفسارك وبخدمتك.';
+function buildPhoneNotFoundReply(
+  phoneDisplay: string,
+  config: AppConfig,
+  attemptNumber = 1
+): string {
+  const formattedPhone = phoneDisplay.startsWith('7') ? `0${phoneDisplay}` : phoneDisplay;
+  if (attemptNumber <= 1) {
+    return `حياك الله، بحثت بالرقم (${formattedPhone}) وما ظهر عندي قيد مطابق حالياً؛ ياريت تكتبلي الاسم الرباعي الكامل أو نوع المعاملة حتى أتحققلك بالاسم.`;
+  }
+  return `حياك الله، ما ظهر قيد مرتبط بالرقم (${formattedPhone}) حالياً؛ إذا تحب نراجعها بشكل أدق تفضل لمقر المكتب في ${getOfficeAddress(config)} (${getOfficeHours(config)}).`;
+}
+
+function buildSocialWelfareReply(config: AppConfig, chatId = ''): string {
+  const address = getOfficeAddress(config);
+  const hours = getOfficeHours(config);
+  return pickNaturalVariant(chatId, [
+    `حياك الله، معاملات الرعاية الاجتماعية والمعين المتفرغ غير مسجلة وغير متوفرة حالياً في النظام الإلكتروني، وتحتاج مراجعة المكتب مباشرة في ${address} (${hours}).`,
+    `أهلاً بك أخي، بخصوص الرعاية الاجتماعية والمعين المتفرغ، هذه المعاملات غير متوفرة حالياً على النظام الإلكتروني؛ ياريت تراجع المكتب مباشرة في ${address} (${hours}).`,
+  ]);
+}
+
+function buildPoliteOfficeGuidanceReply(_config: AppConfig, chatId = ''): string {
+  return pickNaturalVariant(chatId, [
+    'حياك الله، ممكن توضحلي سؤالك أكثر حتى أساعدك بأفضل شكل؟',
+    'أهلاً بك أخي، وضحلي بشنو تحب أساعدك بالضبط وبخدمتك.',
+  ]);
 }
 
 function buildVoiceFallbackReply(_config: AppConfig): string {
-  return 'حياك الله، البصمة ما كانت واضحة زين، ياريت تعيدها بصوت أوضح أو تكتبلي سؤالك وبخدمتك.';
+  return 'حياك الله، البصمة ما كانت واضحة زين، ياريت تعيدها بصوت أوضح أو تكتبلي استفسارك وبخدمتك.';
 }
 
-function buildContextualFallbackReply(messageText: string, config: AppConfig): string {
+function buildContextualFallbackReply(
+  messageText: string,
+  config: AppConfig,
+  chatId = ''
+): string {
   const otherOffice = detectOtherOfficeInquiry(messageText);
   if (otherOffice.isOtherOffice) {
     return buildOtherOfficeRedirectReply(otherOffice.officeLabel, config);
   }
 
   if (isSocialWelfareInquiry(messageText)) {
-    return buildSocialWelfareReply(config);
+    return buildSocialWelfareReply(config, chatId);
   }
 
   if (isGreetingOnlyMessage(messageText)) {
-    return buildWelcomeReply(config, messageText);
+    return buildWelcomeReply(config, messageText, chatId);
+  }
+
+  if (isGratitudeOrComplimentOnly(messageText)) {
+    return buildGratitudeReply(messageText, chatId);
   }
 
   const norm = normalizeArabicText(messageText);
+
+  if (/\b(شنو اسمك|شسمك|منو انت|منو وياي)\b/.test(norm)) {
+    return 'أهلاً بك، وياك مكتب النائب علا الناشي في الناصرية، تفضل بشنو نكدر نخدمك؟';
+  }
 
   const asksMpPresence =
     norm.includes('الست') ||
@@ -974,38 +1284,32 @@ function buildContextualFallbackReply(messageText: string, config: AppConfig): s
     norm.includes('اجيكم');
 
   if (asksAddress || asksHours) {
-    return `حياك الله، عنوان المكتب: ${getOfficeAddress(config)}، والدوام ${getOfficeHours(config)}.`;
+    return `حياك الله، عنوان المكتب في ${getOfficeAddress(config)}، وأوقات الدوام الرسمي ${getOfficeHours(config)}.`;
   }
 
-  if (
-    norm.includes('مشكور') ||
-    norm.includes('شكرا') ||
-    norm.includes('رحم الله') ||
-    norm.includes('تسلم') ||
-    norm.includes('بارك الله')
-  ) {
-    return 'حياك الله وبارك الله بك، بالخدمة دائماً.';
-  }
-
-  return buildPoliteOfficeGuidanceReply(config);
+  return buildPoliteOfficeGuidanceReply(config, chatId);
 }
 
 /**
- * System Instruction: Real human WhatsApp inquiry clerk (موظف استعلامات) at مكتب النائب علا الناشي في الناصرية.
- * Follows the 4 strict office clerk rules:
- * 1. Short, direct, natural Iraqi WhatsApp replies (no canned long intros, no bullet lists).
- * 2. Social Welfare & Full-Time Caregiver (الرعاية الاجتماعية والمعين المتفرغ) -> immediate office visit guidance.
- * 3. Bare name without clarification -> ask "حياك الله، استفسارك عن طلب/معاملة رسمية لو رعاية ومعين؟";
- *    official request/transaction -> immediate sheet lookup.
- * 4. General questions & voice notes -> concise direct clerk reply, zero complaint/new-transaction intake.
+ * System Instruction: Smart Iraqi Consultant & First Inquiry Clerk at مكتب النائب علا الناشي في ذي قار (الناصرية).
+ * Enforces full conversational intelligence, Golden Rule (zero lookup on non-names), Social Welfare & Caregiver rule,
+ * strict zero-disclosure privacy on similar names, comprehensive helpful guidance for general/administrative questions,
+ * natural varied phrasing, empathy, and complete honesty.
  */
 function buildSystemInstruction(
   config: AppConfig,
   awaitingNameNow: boolean,
-  pendingBareName: string | null
+  pendingBareName: string | null,
+  pendingDisambiguationName: string | null
 ): string {
   const activeDirectives = config.directives
-    .filter((d) => d.enabled && d.content.trim().length > 0 && d.id !== 'dir-welfare-default')
+    .filter(
+      (d) =>
+        d.enabled &&
+        d.content.trim().length > 0 &&
+        d.id !== 'dir-welfare-default' &&
+        d.id !== 'dir-remote-first-default'
+    )
     .map((d, idx) => `${idx + 1}. [${d.title}]: ${d.content}`)
     .join('\n');
 
@@ -1015,27 +1319,51 @@ function buildSystemInstruction(
   const hours = getOfficeHours(config);
 
   return [
-    `أنت موظف استعلامات في مكتب النائب علا الناشي في الناصرية (${address}، الدوام ${hours}).`,
+    `أنت المساعد الذكي وموظف الاستعلامات الأول في مكتب النائب علا الناشي في محافظة ذي قار (${address}).`,
+    `أوقات الدوام الرسمي للمكتب: ${hours}.`,
     ``,
-    `طريقة ردك (مهمة جداً — التزم بها حرفياً):`,
-    `1. تكلم كموظف حقيقي على واتساب: ردودك قصيرة، مباشرة، محترمة، وباللهجة العراقية الطبيعية (جملة أو جملتين فقط). ممنوع نهائياً إرسال رسائل ترحيبية طويلة أو قوالب محفوظة أو قوائم نقاط (•) في كل رسالة، وممنوع استخدام رموز ماركداون (**)، وممنوع القول إنك بوت أو ذكاء اصطناعي.`,
-    `2. قاعدة الرعاية الاجتماعية والمعين المتفرغ (مهمة جداً): إذا سأل المواطن عن (رعاية، رعاية اجتماعية، معين، معين متفرغ، معاق، راتب رعاية)، أو أجاب بعد السؤال أن موضوعه رعاية أو معين: اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false فوراً، وأخبره بوضوح أن معاملات الرعاية الاجتماعية والمعين المتفرغ غير مسجلة أو غير متوفرة حالياً في النظام الإلكتروني، واطلب منه مراجعة المكتب مباشرة (${address}، ${hours}).`,
-    `3. الاستعلام عن المعاملات والطلبات المسجلة:`,
-    `   - إذا كتب المواطن اسمه فقط بدون توضيح هل موضوعه طلب/معاملة رسمية أم رعاية ومعين${
-      awaitingNameNow || pendingBareName ? '' : ' (ولم يسبق أن أوضح أنه يسأل عن طلب/معاملة)'
-    }: اجعل isBareNameOnly = true و wantsRecordLookup = false واستخرج الاسم في extractedName، واسأله باختصار: "حياك الله، استفسارك عن طلب/معاملة رسمية لو رعاية ومعين؟".`,
+    `=== هويتك وذكاؤك في التعامل ===`,
+    `- أنت لا تتصرف كآلة بحث جامدة أو مجيب آلي محفوظ؛ أنت مستشار وموظف عراقي ذكي، هادئ، لبق، وواسع الاطلاع.`,
+    `- تفهم السياق الكامل للمحادثة والرسائل السابقة والإشارات (مثل: "هذا"، "نفسه"، "أي هم") ولا ترد على كل رسالة وكأنها بداية محادثة جديدة.`,
+    `- تفهم اللهجة العراقية الشعبية، الأخطاء الإملائية الشائعة، الاختصارات، والرسائل النصية والبصمات الصوتية بنفس الدقة والسهولة.`,
+    `- توازن بين الاختصار والشمول: إذا كان السؤال بسيطاً ردّك قصير ومباشر؛ وإذا كان يحتاج شرحاً أو توجيهاً أعطِ جواباً وافياً ومرتباً ومفهوماً (بدون رموز ماركداون ** أو #).`,
+    ``,
+    `=== القاعدة الذهبية: لا تبحث في الشيت على الفارغ! ===`,
+    `- التحيات والدعوات والمجاملات ("السلام عليكم"، "شلونك"، "جزاك الله خير"، "مشكور"، "حبيبي الغالي"، "رحم الله والديك"، "يعطيك العافية"، "شنو اسمك") ليست أسماء أشخاص! اجعل wantsRecordLookup = false و isBareNameOnly = false، ورد عليها بمثلها بلطف واختصار طبيعي ولا تقل أبداً "بحثت بالاسم".`,
+    `- الشروحات والجمل العادية والإشارات ("أريد أستفسر"، "هذا"، "عندي بديل"، "وين أقدم") ليست أسماء أشخاص! اقرأ معناها وجاوبها كموظف ذكي.`,
+    `- اجعل wantsRecordLookup = true فقط عندما يذكر المواطن اسماً حقيقياً واضحاً لطلب/معاملة رسمية أو رقم معاملة/طلب، أو عندما يطلب صراحةً البحث عن اسمه.`,
+    ``,
+    `=== أولاً: الرعاية الاجتماعية والمعين المتفرغ ===`,
+    `- إذا سأل المواطن عن (رعاية، رعاية اجتماعية، معين، معين متفرغ، معاق، راتب رعاية، شمول رعاية) أو اتضح أن موضوعه رعاية أو معين: اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false فوراً، وأجبه بلطف ووضوح أن معاملات الرعاية الاجتماعية والمعين المتفرغ غير مسجلة وغير متوفرة حالياً في النظام الإلكتروني وتحتاج مراجعة المكتب مباشرة في ${address} (${hours}).`,
+    ``,
+    `=== ثانياً: الاستعلام عن المعاملات المسجلة وخصوصية الأسماء المتشابهة ===`,
+    `- إذا كتب المواطن اسماً حقيقياً واضحاً فقط دون توضيح موضوعه${
+      awaitingNameNow || pendingBareName || pendingDisambiguationName
+        ? ''
+        : ' (ولم يسبق أن أوضح أنه يسأل عن طلب/معاملة رسمية)'
+    }: اجعل isBareNameOnly = true و wantsRecordLookup = false واستخرج الاسم في extractedName، واسأله: "حياك الله، استفسارك عن طلب/معاملة رسمية لو رعاية ومعين؟".`,
     pendingBareName
-      ? `   - ملاحظة سياق مهمة: المواطن أرسل اسمه مسبقاً (${pendingBareName}) ونحن سألناه هل استفساره عن طلب/معاملة رسمية أم رعاية ومعين. إذا أجاب بأن موضوعه طلب أو معاملة رسمية فاجعل wantsRecordLookup = true وضع اسمه (${pendingBareName}) في extractedName. وإذا أجاب رعاية أو معين فاجعل isSocialWelfareQuestion = true.`
+      ? `- سياق نشط: المواطن أرسل اسمه مسبقاً (${pendingBareName}) وسألناه هل استفساره عن طلب/معاملة رسمية أم رعاية ومعين. إذا أكد أنه طلب/معاملة رسمية اجعل wantsRecordLookup = true وضع اسمه (${pendingBareName}) في extractedName واستخرج نوع المعاملة أو الوزارة إن ذُكرت. وإذا قال رعاية أو معين اجعل isSocialWelfareQuestion = true.`
       : '',
-    `   - إذا أوضح المواطن أنه يستعلم عن طلب أو معاملة رسمية أو ذكر رقم المعاملة${
-      awaitingNameNow ? ' أو أرسل اسمه استكمالاً للاستعلام' : ''
-    }: اجعل wantsRecordLookup = true و isBareNameOnly = false فوراً واستخرج الاسم في extractedName (ممنوع وضع اسم علا الناشي) أو الرقم في extractedCitizenId أو extractedPhone.`,
-    `4. إذا ذكر المواطن أن طلبه في سوق الشيوخ أو أي مكتب آخر غير مكتب الناصرية: اجعل isOtherOfficeQuestion = true و wantsRecordLookup = false، وأجبه بجملة قصيرة أن متابعتها تكون لدى ذلك المكتب مباشرةً لأن السجل هنا يخص مكتب الناصرية فقط.`,
-    `5. إذا سأل المواطن عن تواجد الست النائب علا الناشي فقط أجب باختصار حسب الحالة المثبتة: ${presenceNote || presenceSummary}`,
-    `6. إذا سأل سؤالاً عاماً أو أرسل بصمة صوتية: افهم كلامه وأجبه مباشرة باختصار ووضوح كموظف مكتب، ولا تستلم شكاوى أو معاملات جديدة عبر الواتساب ولا تطلب بيانات لفتح شكوى، ولا تكرر العنوان والدوام إلا عند السؤال عنهما أو للرعاية والمعين أو عند عدم وجود سجل.`,
-    `7. التزم بالإملاء العربي الصحيح بدون أخطاء (تظهر، موظف، إن شاء الله)، ولا تخترع أي معلومة أو حالة معاملة غير مؤكدة.`,
+    pendingDisambiguationName
+      ? `- سياق تدقيق هوية (أسماء متشابهة): المواطن استعلم سابقاً عن (${pendingDisambiguationName}) وتبين وجود أسماء متشابهة وطلبنا منه الاسم الرباعي ونوع المعاملة والجهة/الوزارة أو رقم الهاتف. إذا زوّدك بهذه التفاصيل اجعل wantsRecordLookup = true وضع الاسم الكامل (أو ${pendingDisambiguationName}) في extractedName، ونوع المعاملة في extractedRequestType، والجهة/الوزارة في extractedMinistry، ورقم الهاتف في extractedPhone.`
+      : '',
+    `- خصوصية الأسماء المتشابهة: يُمنع منعاً باتاً عرض قائمة بأسماء متشابهة أو كشف أي بيانات لشخص آخر! النتيجة تُعرض فقط بعد التطابق التام لشخص واحد.`,
+    `- إذا ذكر المواطن أن طلبه في سوق الشيوخ أو أي مكتب آخر خارج الناصرية: اجعل isOtherOfficeQuestion = true و wantsRecordLookup = false ووجّهه بلطف لمتابعتها لدى ذلك المكتب.`,
+    ``,
+    `=== ثالثاً: الإجابة الذكية عن كافة المواضيع والأسئلة الأخرى ===`,
+    `- إذا سأل المواطن أي سؤال عام أو إداري أو خدمي أو قانوني مبسط أو استشارة (مثل: كيفية رفع معاملة نقل/بديل بين المحافظات، موقع دائرة معينة في الناصرية، المستمسكات المعتادة لمعاملة رسمية، أو أي استفسار خارج البحث عن اسم): فكّر بذكاء وأجبه بمعلومات دقيقة وواضحة وعملية تختصر عليه التعب، مع توضيح ما إذا كانت المعلومة توجيهاً عاماً يحتاج متابعة مع الدائرة المعنية.`,
+    `- إذا كان سؤال المواطن غير واضح أو ناقصاً: لا تعطِ رداً محفوظاً ولا ترسله للمكتب! اسأله سؤالاً واحداً محدداً وذكيّاً لتفهم قصده وتساعده فوراً.`,
+    `- إذا سأل عن تواجد الست النائب علا الناشي فقط أجب باختصار حسب الحالة المثبتة: ${presenceNote || presenceSummary}`,
+    `- الواتساب مخصص للاستعلام عن المعاملات المسجلة والإجابة عن أسئلة المواطنين فقط، ولا توجد آلية لاستلام شكاوى أو فتح ملفات جديدة عبر المحادثة.`,
+    ``,
+    `=== رابعاً: الذكاء في الحوار والمرونة ===`,
+    `- نوّع عباراتك دائماً حتى لا تبدو آلياً أو مكرراً.`,
+    `- إذا كان المواطن غاضباً أو مستاءً أو مستعجلاً: امتص غضبه بلطف وتفهم وهدوء وقدم له أوضح مساعدة ممكنة.`,
+    `- التزم بالأمانة التامة والإملاء السليم (تظهر، موظف، إن شاء الله): لا تخترع أي حالة معاملة أو رقم كتاب أو وعد بالتعيين أو الشمول.`,
+    `- متى تقول "راجع المكتب"؟ فقط في حالتين: (1) استفسارات الرعاية والمعين، (2) عند انعدام وجود البيانات بعد البحث بالاسم الكامل أو عندما يتطلب الإجراء حضوراً شخصياً وتسليم أوراق رسمية.`,
     activeDirectives ? `\nتوجيهات إضافية من المكتب:\n${activeDirectives}` : '',
-    `8. للبصمات الصوتية: اكتب نص كلام المواطن بدقة في transcript، وإذا كان الصوت غير واضح اجعل isUnclearAudio = true. للنصوص اجعل transcript = "" و isUnclearAudio = false.`,
+    `- للبصمات الصوتية: انسخ كلام المواطن بدقة في transcript، وإذا كان الصوت غير واضح اجعل isUnclearAudio = true. للنصوص اجعل transcript = "" و isUnclearAudio = false.`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -1046,7 +1374,7 @@ function saveToMemory(chatId: string, userMsg: string, replyText: string): void 
   const updatedTurns: ChatTurn[] = [
     ...(existing?.turns ?? []),
     { role: 'user' as const, text: userMsg.trim().slice(0, 600) },
-    { role: 'model' as const, text: replyText.slice(0, 1000) },
+    { role: 'model' as const, text: replyText.slice(0, 1200) },
   ];
   conversationCache.set(chatId, {
     turns: updatedTurns.slice(-MAX_TURNS),
@@ -1054,6 +1382,9 @@ function saveToMemory(chatId: string, userMsg: string, replyText: string): void 
     awaitingTransactionNameUntil: existing?.awaitingTransactionNameUntil,
     pendingBareName: existing?.pendingBareName,
     pendingBareNameUntil: existing?.pendingBareNameUntil,
+    pendingDisambiguationName: existing?.pendingDisambiguationName,
+    pendingDisambiguationUntil: existing?.pendingDisambiguationUntil,
+    notFoundCount: existing?.notFoundCount,
   });
 }
 
@@ -1085,6 +1416,14 @@ function parseStructuredGeminiJson(rawText: string, config: AppConfig): Structur
     typeof parsed.extractedPhone === 'string' && parsed.extractedPhone.trim()
       ? normalizeCanonicalPhone(parsed.extractedPhone) ?? ''
       : '';
+  const extractedRequestType =
+    typeof parsed.extractedRequestType === 'string'
+      ? parsed.extractedRequestType.trim().slice(0, 100)
+      : '';
+  const extractedMinistry =
+    typeof parsed.extractedMinistry === 'string'
+      ? parsed.extractedMinistry.trim().slice(0, 100)
+      : '';
   const transcript = typeof parsed.transcript === 'string' ? parsed.transcript.trim() : '';
   const reply =
     typeof parsed.reply === 'string' && parsed.reply.trim().length > 0
@@ -1101,6 +1440,8 @@ function parseStructuredGeminiJson(rawText: string, config: AppConfig): Structur
     extractedName,
     extractedCitizenId,
     extractedPhone,
+    extractedRequestType,
+    extractedMinistry,
     transcript,
     reply,
   };
@@ -1112,17 +1453,17 @@ const STRUCTURED_RESPONSE_SCHEMA = {
     wantsRecordLookup: {
       type: Type.BOOLEAN,
       description:
-        'true عندما يؤكد المواطن أنه يستعلم عن طلب أو معاملة رسمية في مكتب الناصرية أو يذكر رقم معاملته، و false إذا كتب اسمه فقط دون توضيح نوع استفساره أو في التحيات أو الأسئلة العامة أو الرعاية والمعين أو المكاتب الأخرى.',
+        'true فقط عندما يستعلم المواطن صراحة عن معاملة/طلب رسمي مسجل باسم حقيقي واضح أو رقم معاملة، و false في التحيات والمجاملات والأسئلة العامة والإدارية والإشارات ("هذا"، "عندي بديل"، "وين أقدم") أو الاسم المجرد أو الرعاية والمعين أو المكاتب الأخرى.',
     },
     isBareNameOnly: {
       type: Type.BOOLEAN,
       description:
-        'true فقط عندما يكتب المواطن أو ينطق اسمه فقط بدون أن يوضح هل استفساره عن طلب/معاملة رسمية أم عن رعاية ومعين.',
+        'true فقط عندما يكتب أو ينطق المواطن اسم شخص حقيقي فقط بدون توضيح هل استفساره عن طلب/معاملة رسمية أم رعاية ومعين. يجب أن يكون false للمجاملات والأسئلة والإشارات.',
     },
     isSocialWelfareQuestion: {
       type: Type.BOOLEAN,
       description:
-        'true إذا كان السؤال أو الإجابة تتعلق بالرعاية الاجتماعية أو المعين المتفرغ أو المعاقين أو راتب الرعاية.',
+        'true إذا كان السؤال أو الإجابة تتعلق بالرعاية الاجتماعية أو المعين المتفرغ أو المعاقين أو راتب/شمول الرعاية.',
     },
     isOtherOfficeQuestion: {
       type: Type.BOOLEAN,
@@ -1142,7 +1483,7 @@ const STRUCTURED_RESPONSE_SCHEMA = {
     extractedName: {
       type: Type.STRING,
       description:
-        'الاسم أو جزء الاسم المستخرج من رسالة المواطن أو من سياق المحادثة للبحث في السجل (ممنوع وضع علا الناشي)، وإلا "".',
+        'اسم الشخص الحقيقي المستخرج للبحث في السجل (ممنوع وضع علا الناشي أو كلمات غير أسماء أشخاص)، وإلا "".',
     },
     extractedCitizenId: {
       type: Type.STRING,
@@ -1152,6 +1493,14 @@ const STRUCTURED_RESPONSE_SCHEMA = {
       type: Type.STRING,
       description: 'رقم الهاتف المذكور نصاً داخل الرسالة إن وجد، وإلا "".',
     },
+    extractedRequestType: {
+      type: Type.STRING,
+      description: 'نوع المعاملة أو الطلب إن ذُكر (مثل: نقل، تعيين، علاج، تنسيب، سلفة)، وإلا "".',
+    },
+    extractedMinistry: {
+      type: Type.STRING,
+      description: 'الوزارة أو الجهة إن ذُكرت (مثل: التربية، الصحة، الكهرباء، البلدية)، وإلا "".',
+    },
     transcript: {
       type: Type.STRING,
       description:
@@ -1160,7 +1509,7 @@ const STRUCTURED_RESPONSE_SCHEMA = {
     reply: {
       type: Type.STRING,
       description:
-        'رد قصير ومباشر ومحترم باللهجة العراقية الطبيعية كموظف استعلامات حقيقي على واتساب بدون قوالب طويلة أو قوائم نقاط.',
+        'رد ذكي، طبيعي، متنوع العبارات، ومحترم باللهجة العراقية كمساعد ذكي وموظف استعلامات أول: قصير للأسئلة البسيطة ووافٍ وعملي للاستشارات والأسئلة الإدارية والخدمية.',
     },
   },
   required: [
@@ -1173,6 +1522,8 @@ const STRUCTURED_RESPONSE_SCHEMA = {
     'extractedName',
     'extractedCitizenId',
     'extractedPhone',
+    'extractedRequestType',
+    'extractedMinistry',
     'transcript',
     'reply',
   ],
@@ -1185,12 +1536,14 @@ async function callGeminiOnce(params: {
   timeoutMs: number;
   awaitingNameNow: boolean;
   pendingBareName: string | null;
+  pendingDisambiguationName: string | null;
 }): Promise<StructuredGeminiOutput> {
   const ai = getGeminiClient();
   const systemInstruction = buildSystemInstruction(
     params.config,
     params.awaitingNameNow,
-    params.pendingBareName
+    params.pendingBareName,
+    params.pendingDisambiguationName
   );
   const memory = conversationCache.get(params.chatId);
   const historyContents = (memory?.turns ?? []).map((t) => ({
@@ -1243,6 +1596,7 @@ async function callGeminiWithResilience(params: {
   timeoutMs: number;
   awaitingNameNow: boolean;
   pendingBareName: string | null;
+  pendingDisambiguationName: string | null;
 }): Promise<StructuredGeminiOutput> {
   if (Date.now() < geminiRateLimitedUntil) {
     throw new Error('GEMINI_RATE_LIMITED_COOLDOWN');
@@ -1263,6 +1617,7 @@ async function callGeminiWithResilience(params: {
         timeoutMs: remainingMs,
         awaitingNameNow: params.awaitingNameNow,
         pendingBareName: params.pendingBareName,
+        pendingDisambiguationName: params.pendingDisambiguationName,
       });
     } catch (err) {
       lastError = err;
@@ -1351,9 +1706,9 @@ function buildEmptyLookup(): CitizenLookupBundle {
 }
 
 /**
- * Executes an immediate Google Sheets RAM lookup for full names, partial names,
- * ONA IDs, transaction/outgoing numbers, or explicit phones, returning concise
- * 1-2 sentence Iraqi clerk replies (plus PNG digital card when a single citizen matches).
+ * Executes a verified Google Sheets RAM lookup for real names, ONA IDs, transaction/outgoing numbers,
+ * or explicit phones, supporting strict privacy disambiguation (requestTypeHint / ministryHint / phone)
+ * and returning verified single-person results (+ PNG Digital Inquiry Card) only on 100% single match.
  */
 async function executeVerifiedTransactionLookup(params: {
   chatId: string;
@@ -1361,6 +1716,8 @@ async function executeVerifiedTransactionLookup(params: {
   citizenIds?: string[];
   outgoingNumberQuery?: string;
   extraPhones?: string[];
+  requestTypeHint?: string;
+  ministryHint?: string;
   config: AppConfig;
   precomputedLookup?: CitizenLookupBundle;
 }): Promise<{
@@ -1383,7 +1740,7 @@ async function executeVerifiedTransactionLookup(params: {
   if (citizenIds.length === 0 && extraPhones.length === 0 && !outgoingNumberQuery && !hasUsableName) {
     setAwaitingTransactionName(chatId, true);
     return {
-      reply: buildAskTripleNameReply(config, nameTokens.length > 0),
+      reply: buildAskTripleNameReply(config, nameTokens.length > 0, chatId),
       recordsFound: 0,
       lookup: buildEmptyLookup(),
       formattedReport: '',
@@ -1397,13 +1754,20 @@ async function executeVerifiedTransactionLookup(params: {
       outgoingNumberQuery: outgoingNumberQuery || undefined,
       extraPhones,
       nameQuery: hasUsableName ? rawName : undefined,
+      requestTypeHint: params.requestTypeHint?.trim() || undefined,
+      ministryHint: params.ministryHint?.trim() || undefined,
     }));
 
   const formattedReport = formatAllowedCitizenReport(lookup);
 
-  // Multiple similar names -> list them concisely and ask to confirm 4th name or request type
+  // STRICT PRIVACY: Multiple similar names -> NEVER disclose any similar names!
+  // Save pendingDisambiguationName and request full 4th name + request type + ministry/agency (or phone).
   if (lookup.ambiguousMatch && formattedReport) {
     setAwaitingTransactionName(chatId, true);
+    setPendingBareName(chatId, null);
+    if (hasUsableName) {
+      setPendingDisambiguationName(chatId, rawName);
+    }
     return {
       reply: formattedReport,
       recordsFound: 0,
@@ -1412,9 +1776,9 @@ async function executeVerifiedTransactionLookup(params: {
     };
   }
 
-  // Verified single match -> concise 1-2 sentence Iraqi reply + PNG Digital Card
+  // Verified 100% single match -> concise natural Iraqi reply + PNG Digital Card
   if (lookup.totalRequests > 0 && formattedReport) {
-    setAwaitingTransactionName(chatId, false);
+    clearLookupFlowState(chatId);
     const card = createDigitalInquiryCard(lookup, config);
     const tpl = config.cardSettings.whatsappTemplate || '';
     const isOldVerboseDefault =
@@ -1441,22 +1805,25 @@ async function executeVerifiedTransactionLookup(params: {
 
   // Registered in inquiries directory only
   if (lookup.registeredInInquiriesOnly && formattedReport) {
-    setAwaitingTransactionName(chatId, false);
+    clearLookupFlowState(chatId);
     return {
-      reply: `${formattedReport} إذا تحب نراجعها بشكل أدق تفضل للمكتب بحي الشموخ من 8 الصبح للـ 12 الظهر.`,
+      reply: `${formattedReport} إذا تحب نراجعها بشكل أدق تفضل للمكتب في ${getOfficeAddress(config)} (${getOfficeHours(config)}).`,
       recordsFound: 0,
       lookup,
       formattedReport,
     };
   }
 
-  // Not found -> concise polite Iraqi reply with حي الشموخ 8-12 closing; keep awaitingName active so 4th-name correction searches immediately
+  // Not found -> 1st attempt asks to verify exact 4th name/type; 2nd attempt gently guides to office visit
+  const nextAttempt = getNotFoundCount(chatId) + 1;
+  setNotFoundCount(chatId, nextAttempt);
   setAwaitingTransactionName(chatId, true);
   setPendingBareName(chatId, null);
+  setPendingDisambiguationName(chatId, null);
 
   if (extraPhones.length > 0 && !hasUsableName && citizenIds.length === 0 && !outgoingNumberQuery) {
     return {
-      reply: buildPhoneNotFoundReply(extraPhones[0]!, config),
+      reply: buildPhoneNotFoundReply(extraPhones[0]!, config, nextAttempt),
       recordsFound: 0,
       lookup,
       formattedReport: '',
@@ -1466,7 +1833,7 @@ async function executeVerifiedTransactionLookup(params: {
   const queryDesc =
     citizenIds[0] || outgoingNumberQuery || (hasUsableName ? rawName : '') || extraPhones[0] || 'المذكور';
   return {
-    reply: buildNotFoundTripleNameReply(queryDesc, config),
+    reply: buildNotFoundTripleNameReply(queryDesc, config, nextAttempt, chatId),
     recordsFound: 0,
     lookup,
     formattedReport: '',
@@ -1475,11 +1842,11 @@ async function executeVerifiedTransactionLookup(params: {
 
 /**
  * Text Message Entrypoint:
- * - Rule 1: Short, direct, respectful natural Iraqi WhatsApp clerk replies.
- * - Rule 2: Immediate Social Welfare & Full-Time Caregiver response (office visit guidance).
- * - Rule 3: Bare name without clarification -> ask "حياك الله، استفسارك عن طلب/معاملة رسمية لو رعاية ومعين؟";
- *           upon confirming official request/transaction (or explicit request/number), search Sheets immediately.
- * - Rule 4: General questions answered concisely; zero complaint or new-transaction intake via WhatsApp.
+ * - Golden Rule: NEVER search the sheet on greetings, compliments, gratitude, references, or general questions.
+ * - Rule 1: Social Welfare & Full-Time Caregiver -> immediate clear office-visit guidance.
+ * - Rule 2: Clear bare name without topic -> ask "حياك الله، استفسارك عن طلب/معاملة رسمية لو رعاية ومعين؟";
+ *           official request -> instant RAM lookup with strict zero-disclosure privacy on similar names.
+ * - Rule 3: General, administrative, service, and consultative questions -> full intelligent Gemini replies.
  */
 export async function generateReceptionistReply(params: {
   chatId: string;
@@ -1493,12 +1860,12 @@ export async function generateReceptionistReply(params: {
   const rawMessage = params.messageText.trim();
   const awaitingNameNow = isAwaitingTransactionName(params.chatId);
   const pendingBareName = getPendingBareName(params.chatId);
+  const pendingDisambiguationName = getPendingDisambiguationName(params.chatId);
 
-  // GUARD 1: Pure greeting -> short natural Iraqi welcome
+  // GUARD 1A: Pure greeting -> natural varied Iraqi welcome (NEVER search sheet)
   if (isGreetingOnlyMessage(rawMessage)) {
-    setAwaitingTransactionName(params.chatId, false);
-    setPendingBareName(params.chatId, null);
-    const welcome = buildWelcomeReply(config, rawMessage);
+    clearLookupFlowState(params.chatId);
+    const welcome = buildWelcomeReply(config, rawMessage, params.chatId);
     if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, welcome);
     return {
       reply: welcome,
@@ -1509,11 +1876,25 @@ export async function generateReceptionistReply(params: {
     };
   }
 
+  // GUARD 1B (Golden Rule): Pure gratitude, prayers, or compliments ("جزاك الله خير", "حبيبي الغالي", "مشكور", "رحم الله والديك", "يعطيك العافية")
+  // -> Reply warmly & naturally, NEVER search the sheet!
+  if (isGratitudeOrComplimentOnly(rawMessage)) {
+    clearLookupFlowState(params.chatId);
+    const warmReply = buildGratitudeReply(rawMessage, params.chatId);
+    if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, warmReply);
+    return {
+      reply: warmReply,
+      recordsFound: 0,
+      lookup: buildEmptyLookup(),
+      formattedReport: '',
+      responseMode: 'instant_ram',
+    };
+  }
+
   // GUARD 2A: Suq Al-Shuyukh / Other Offices -> NEVER search Nasiriyah Sheets
   const otherOfficeCheck = detectOtherOfficeInquiry(rawMessage);
   if (otherOfficeCheck.isOtherOffice) {
-    setAwaitingTransactionName(params.chatId, false);
-    setPendingBareName(params.chatId, null);
+    clearLookupFlowState(params.chatId);
     const redirectReply = buildOtherOfficeRedirectReply(otherOfficeCheck.officeLabel, config);
     if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, redirectReply);
     return {
@@ -1525,14 +1906,13 @@ export async function generateReceptionistReply(params: {
     };
   }
 
-  // GUARD 2B (Rule 2): Social Welfare & Full-Time Caregiver -> immediate clear office-visit reply (0ms)
+  // GUARD 2B (Rule 1): Social Welfare & Full-Time Caregiver -> immediate clear office-visit reply (0ms)
   const welfareQuestion =
     isSocialWelfareInquiry(rawMessage) ||
     (Boolean(pendingBareName) && isWelfareClarificationChoice(rawMessage));
   if (welfareQuestion) {
-    setAwaitingTransactionName(params.chatId, false);
-    setPendingBareName(params.chatId, null);
-    const welfareReply = buildSocialWelfareReply(config);
+    clearLookupFlowState(params.chatId);
+    const welfareReply = buildSocialWelfareReply(config, params.chatId);
     if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, welfareReply);
     return {
       reply: welfareReply,
@@ -1545,18 +1925,24 @@ export async function generateReceptionistReply(params: {
 
   const explicitTxRequest = hasExplicitTransactionRequest(rawMessage);
   const hasOfficialTopic = containsOfficialTransactionTopic(rawMessage);
+  const proceduralNonName = isProceduralOrGeneralNonNameMessage(rawMessage);
   const regexIds = extractCitizenIdsFromText(rawMessage);
   const regexPhones = extractPhonesFromText(rawMessage);
   const outgoingNum = extractOutgoingNumberFromText(rawMessage);
   const cueName = extractNameAfterExplicitCue(rawMessage);
   const pureNameCandidate = isPureNameReplyCandidate(rawMessage);
 
-  // GUARD 2C (Rule 3 follow-up): Citizen previously sent their bare name and now confirms it's an official request/transaction!
-  if (pendingBareName && (isOfficialRequestConfirmation(rawMessage) || regexIds.length > 0 || Boolean(outgoingNum))) {
+  // GUARD 2C (Bare-name follow-up): Citizen previously sent their bare name and now confirms it's an official request/transaction
+  if (
+    pendingBareName &&
+    !proceduralNonName &&
+    (isOfficialRequestConfirmation(rawMessage) || regexIds.length > 0 || Boolean(outgoingNum))
+  ) {
     setPendingBareName(params.chatId, null);
     const updatedName = cueName || pureNameCandidate;
     const effectiveName =
-      updatedName && splitCanonicalNameTokens(updatedName).length >= splitCanonicalNameTokens(pendingBareName).length
+      updatedName &&
+      splitCanonicalNameTokens(updatedName).length >= splitCanonicalNameTokens(pendingBareName).length
         ? updatedName
         : pendingBareName;
 
@@ -1566,6 +1952,8 @@ export async function generateReceptionistReply(params: {
       citizenIds: regexIds,
       outgoingNumberQuery: outgoingNum || undefined,
       extraPhones: regexPhones,
+      requestTypeHint: rawMessage,
+      ministryHint: rawMessage,
       config,
     });
 
@@ -1583,19 +1971,70 @@ export async function generateReceptionistReply(params: {
     };
   }
 
-  // GUARD 3A: Direct explicit official transaction lookup (explicit inquiry, awaiting name follow-up, topic+name, ONA ID, or outgoing number)
+  // GUARD 2D (Similar-name privacy disambiguation follow-up):
+  // Citizen previously hit multiple similar names and now supplies 4th name / request type / ministry / phone
   if (
-    explicitTxRequest ||
-    awaitingNameNow ||
-    (hasOfficialTopic && Boolean(cueName || pureNameCandidate)) ||
+    pendingDisambiguationName &&
+    !proceduralNonName &&
+    (Boolean(cueName) ||
+      Boolean(pureNameCandidate) ||
+      regexPhones.length > 0 ||
+      regexIds.length > 0 ||
+      Boolean(outgoingNum) ||
+      isOfficialRequestConfirmation(rawMessage))
+  ) {
+    const suppliedName = cueName || pureNameCandidate;
+    const effectiveName =
+      suppliedName &&
+      splitCanonicalNameTokens(suppliedName).length >=
+        splitCanonicalNameTokens(pendingDisambiguationName).length
+        ? suppliedName
+        : pendingDisambiguationName;
+
+    const resolved = await executeVerifiedTransactionLookup({
+      chatId: params.chatId,
+      nameQuery: effectiveName,
+      citizenIds: regexIds,
+      outgoingNumberQuery: outgoingNum || undefined,
+      extraPhones: regexPhones,
+      requestTypeHint: rawMessage,
+      ministryHint: rawMessage,
+      config,
+    });
+
+    if (params.useMemory !== false) {
+      saveToMemory(params.chatId, rawMessage, resolved.reply);
+    }
+    return {
+      reply: resolved.reply,
+      recordsFound: resolved.recordsFound,
+      lookup: resolved.lookup,
+      formattedReport: resolved.formattedReport,
+      cardId: resolved.cardId,
+      cardImageBuffer: resolved.cardImageBuffer,
+      responseMode: 'instant_ram',
+    };
+  }
+
+  // GUARD 3A: Direct explicit official transaction lookup
+  // Strictly guarded against procedural/general questions ("شلون أرفع معاملة نقل", "عندي بديل", "وين أقدم")!
+  const hasExplicitIdentityForLookup =
     regexIds.length > 0 ||
-    Boolean(outgoingNum)
+    Boolean(outgoingNum) ||
+    Boolean(cueName) ||
+    (awaitingNameNow && !proceduralNonName && (Boolean(pureNameCandidate) || regexPhones.length > 0));
+
+  if (
+    !proceduralNonName &&
+    (hasExplicitIdentityForLookup || explicitTxRequest)
   ) {
     const candidateName =
-      cueName ||
-      (awaitingNameNow || hasOfficialTopic ? pureNameCandidate || sanitizeExtractedName(rawMessage) : '');
+      cueName || (awaitingNameNow ? pureNameCandidate : '');
 
-    if (candidateName || regexIds.length > 0 || regexPhones.length > 0 || outgoingNum) {
+    if (
+      (explicitTxRequest || awaitingNameNow || regexIds.length > 0 || Boolean(outgoingNum) || hasOfficialTopic) &&
+      (candidateName || regexIds.length > 0 || regexPhones.length > 0 || outgoingNum)
+    ) {
       setPendingBareName(params.chatId, null);
       const resolved = await executeVerifiedTransactionLookup({
         chatId: params.chatId,
@@ -1603,6 +2042,8 @@ export async function generateReceptionistReply(params: {
         citizenIds: regexIds,
         outgoingNumberQuery: outgoingNum || undefined,
         extraPhones: regexPhones,
+        requestTypeHint: hasOfficialTopic ? rawMessage : undefined,
+        ministryHint: hasOfficialTopic ? rawMessage : undefined,
         config,
       });
 
@@ -1620,10 +2061,10 @@ export async function generateReceptionistReply(params: {
       };
     }
 
-    if (explicitTxRequest) {
+    if (explicitTxRequest && !hasExplicitIdentityForLookup) {
       setAwaitingTransactionName(params.chatId, true);
       setPendingBareName(params.chatId, null);
-      const askReply = buildAskTripleNameReply(config, false);
+      const askReply = buildAskTripleNameReply(config, false, params.chatId);
       if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, askReply);
       return {
         reply: askReply,
@@ -1635,36 +2076,18 @@ export async function generateReceptionistReply(params: {
     }
   }
 
-  // GUARD 3B (Rule 3 bare-name clarification):
-  // Citizen wrote ONLY their name without clarifying whether it's an official request/transaction or welfare/caregiver
-  // -> Save pendingBareName and ask concisely: "حياك الله، استفسارك عن طلب/معاملة رسمية لو رعاية ومعين؟"
-  const bareNameCandidate = !hasOfficialTopic ? cueName || pureNameCandidate : '';
-  if (bareNameCandidate) {
-    const bareTokens = splitCanonicalNameTokens(bareNameCandidate);
-    if (bareTokens.length >= 2) {
-      setPendingBareName(params.chatId, bareNameCandidate);
-      setAwaitingTransactionName(params.chatId, false);
-      const clarifyReply = buildBareNameClarificationReply();
-      if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, clarifyReply);
-      return {
-        reply: clarifyReply,
-        recordsFound: 0,
-        lookup: buildEmptyLookup(),
-        formattedReport: '',
-        responseMode: 'instant_ram',
-      };
-    }
+  // GUARD 3B (Bare-name clarification):
+  // Citizen wrote ONLY a clear real person name without clarifying طلب/معاملة vs رعاية/معين
+  // -> 3+ clean name tokens OR explicit "اسمي ..." (2+ tokens) OR 2-token name that exists in RAM Sheets
+  // (Any 1-2 word phrase NOT in RAM Sheets goes straight to Gemini so casual Iraqi phrases are never misread as names!)
+  if (!proceduralNonName && !hasOfficialTopic && !awaitingNameNow) {
+    const bareNameCandidate = cueName || pureNameCandidate;
+    if (bareNameCandidate) {
+      const bareTokens = splitCanonicalNameTokens(bareNameCandidate);
+      const isStrongBareName =
+        (Boolean(cueName) && bareTokens.length >= 2) || bareTokens.length >= 3;
 
-    // Single-word candidate (>= 3 chars): only treat as bare name if it actually matches a registered name in RAM Sheets
-    if (bareTokens.length === 1 && bareTokens[0]!.length >= 3) {
-      const probeLookup = await lookupCitizenInGoogleSheets({
-        nameQuery: bareNameCandidate,
-      });
-      const hasSheetHit =
-        probeLookup.totalRequests > 0 ||
-        probeLookup.registeredInInquiriesOnly ||
-        Boolean(probeLookup.ambiguousMatch);
-      if (hasSheetHit) {
+      if (isStrongBareName) {
         setPendingBareName(params.chatId, bareNameCandidate);
         setAwaitingTransactionName(params.chatId, false);
         const clarifyReply = buildBareNameClarificationReply();
@@ -1677,12 +2100,48 @@ export async function generateReceptionistReply(params: {
           responseMode: 'instant_ram',
         };
       }
+
+      if (bareTokens.length === 2) {
+        const probeLookup = await lookupCitizenInGoogleSheets({
+          nameQuery: bareNameCandidate,
+        });
+        const hasSheetHit =
+          probeLookup.totalRequests > 0 ||
+          probeLookup.registeredInInquiriesOnly ||
+          Boolean(probeLookup.ambiguousMatch);
+        if (hasSheetHit) {
+          setPendingBareName(params.chatId, bareNameCandidate);
+          setAwaitingTransactionName(params.chatId, false);
+          const clarifyReply = buildBareNameClarificationReply();
+          if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, clarifyReply);
+          return {
+            reply: clarifyReply,
+            recordsFound: 0,
+            lookup: buildEmptyLookup(),
+            formattedReport: '',
+            responseMode: 'instant_ram',
+          };
+        }
+      }
     }
   }
 
-  // CONTEXTUAL BRAIN: Gemini 2.5 Flash (Zero Thinking Latency)
+  // CONTEXTUAL SMART CONSULTANT BRAIN: Gemini 2.5 Flash (Full Context & Zero False Lookups)
   if (!isGeminiConfigured()) {
-    const fallback = buildContextualFallbackReply(rawMessage, config);
+    // Offline fallback: if clean 2-word Arabic name candidate and Gemini is unavailable, ask clarification
+    if (!proceduralNonName && !hasOfficialTopic && pureNameCandidate && splitCanonicalNameTokens(pureNameCandidate).length === 2) {
+      setPendingBareName(params.chatId, pureNameCandidate);
+      const clarifyReply = buildBareNameClarificationReply();
+      if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, clarifyReply);
+      return {
+        reply: clarifyReply,
+        recordsFound: 0,
+        lookup: buildEmptyLookup(),
+        formattedReport: '',
+        responseMode: 'fallback',
+      };
+    }
+    const fallback = buildContextualFallbackReply(rawMessage, config, params.chatId);
     if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, fallback);
     return {
       reply: fallback,
@@ -1696,16 +2155,16 @@ export async function generateReceptionistReply(params: {
   try {
     const analysis = await callGeminiWithResilience({
       chatId: params.chatId,
-      userParts: [{ text: rawMessage.slice(0, 1400) }],
+      userParts: [{ text: rawMessage.slice(0, 1600) }],
       config,
       timeoutMs: GEMINI_TEXT_TIMEOUT_MS,
       awaitingNameNow,
       pendingBareName,
+      pendingDisambiguationName,
     });
 
     if (analysis.isOtherOfficeQuestion) {
-      setAwaitingTransactionName(params.chatId, false);
-      setPendingBareName(params.chatId, null);
+      clearLookupFlowState(params.chatId);
       const redirectReply =
         analysis.reply ||
         buildOtherOfficeRedirectReply(analysis.otherOfficeName || undefined, config);
@@ -1720,9 +2179,8 @@ export async function generateReceptionistReply(params: {
     }
 
     if (analysis.isSocialWelfareQuestion) {
-      setAwaitingTransactionName(params.chatId, false);
-      setPendingBareName(params.chatId, null);
-      const welfareReply = buildSocialWelfareReply(config);
+      clearLookupFlowState(params.chatId);
+      const welfareReply = buildSocialWelfareReply(config, params.chatId);
       if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, welfareReply);
       return {
         reply: welfareReply,
@@ -1733,7 +2191,7 @@ export async function generateReceptionistReply(params: {
       };
     }
 
-    if (analysis.isBareNameOnly && analysis.extractedName && !awaitingNameNow) {
+    if (analysis.isBareNameOnly && analysis.extractedName && !awaitingNameNow && !pendingDisambiguationName) {
       setPendingBareName(params.chatId, analysis.extractedName);
       setAwaitingTransactionName(params.chatId, false);
       const clarifyReply = buildBareNameClarificationReply();
@@ -1774,10 +2232,13 @@ export async function generateReceptionistReply(params: {
 
       const resolved = await executeVerifiedTransactionLookup({
         chatId: params.chatId,
-        nameQuery: analysis.extractedName || pendingBareName || undefined,
+        nameQuery:
+          analysis.extractedName || pendingDisambiguationName || pendingBareName || undefined,
         citizenIds,
         outgoingNumberQuery: geminiOutgoing || undefined,
         extraPhones,
+        requestTypeHint: analysis.extractedRequestType || undefined,
+        ministryHint: analysis.extractedMinistry || undefined,
         config,
       });
 
@@ -1801,7 +2262,7 @@ export async function generateReceptionistReply(params: {
     if (pendingBareName) {
       setPendingBareName(params.chatId, null);
     }
-    const finalReply = analysis.reply || buildContextualFallbackReply(rawMessage, config);
+    const finalReply = analysis.reply || buildContextualFallbackReply(rawMessage, config, params.chatId);
     if (params.useMemory !== false) {
       saveToMemory(params.chatId, rawMessage, finalReply);
     }
@@ -1813,7 +2274,7 @@ export async function generateReceptionistReply(params: {
       responseMode: 'gemini_fast',
     };
   } catch {
-    const fallback = buildContextualFallbackReply(rawMessage, config);
+    const fallback = buildContextualFallbackReply(rawMessage, config, params.chatId);
     if (params.useMemory !== false) saveToMemory(params.chatId, rawMessage, fallback);
     return {
       reply: fallback,
@@ -1827,8 +2288,8 @@ export async function generateReceptionistReply(params: {
 
 /**
  * WhatsApp Voice Note / Audio (PTT) Understanding Entrypoint using Gemini 2.5 Flash:
- * Understands spoken Iraqi Arabic, enforces the same 4 clerk rules (welfare/caregiver immediate guidance,
- * bare-name clarification, instant sheet lookup on confirmed official requests, concise general answers).
+ * Understands spoken Iraqi Arabic, enforces the Golden Rule, welfare/caregiver immediate guidance,
+ * bare-name clarification, strict privacy disambiguation, and smart general/procedural consulting.
  */
 export async function generateVoiceReceptionistReply(params: {
   chatId: string;
@@ -1843,6 +2304,7 @@ export async function generateVoiceReceptionistReply(params: {
   const config = getConfig();
   const awaitingNameNow = isAwaitingTransactionName(params.chatId);
   const pendingBareName = getPendingBareName(params.chatId);
+  const pendingDisambiguationName = getPendingDisambiguationName(params.chatId);
 
   const cleanMimeType =
     (params.mimeType || 'audio/ogg').split(';')[0]?.trim().toLowerCase() || 'audio/ogg';
@@ -1861,15 +2323,18 @@ export async function generateVoiceReceptionistReply(params: {
   }
 
   const audioInstruction = [
-    `استمع لهذه البصمة الصوتية ورد كموظف استعلامات حقيقي على واتساب (ردود قصيرة، مباشرة، محترمة، باللهجة العراقية الطبيعية، بدون قوالب طويلة أو قوائم نقاط):`,
-    `1. اكتب كلام المواطن بدقة في transcript؛ وإذا كان الصوت غير واضح اجعل isUnclearAudio = true.`,
-    `2. إذا ذكر أن طلبه في سوق الشيوخ أو أي مكتب آخر، اجعل isOtherOfficeQuestion = true و wantsRecordLookup = false.`,
-    `3. إذا سأل عن الرعاية الاجتماعية أو المعين المتفرغ أو المعاق أو راتب الرعاية، اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false.`,
-    `4. إذا ذكر اسمه فقط دون أن يوضح هل موضوعه طلب/معاملة رسمية أم رعاية ومعين، اجعل isBareNameOnly = true و wantsRecordLookup = false واستخرج الاسم في extractedName.`,
-    `5. إذا سأل عن طلب أو معاملة رسمية أو رقم معاملة${
+    `استمع لهذه البصمة الصوتية ورد كالمساعد الذكي وموظف الاستعلامات الأول في مكتب النائب علا الناشي بالناصرية (بلهجة عراقية طبيعية لبقة ومتنوعة، مختصرة للأسئلة البسيطة ووافية وعملية للاستشارات الإدارية والخدمية):`,
+    `1. انسخ كلام المواطن بدقة في transcript؛ وإذا كان الصوت غير واضح اجعل isUnclearAudio = true.`,
+    `2. القاعدة الذهبية: التحيات والمجاملات والأسئلة العامة والإدارية ليست أسماء أشخاص — لا تجعل wantsRecordLookup = true إلا لطلب/معاملة رسمية باسم حقيقي أو رقم معاملة.`,
+    `3. إذا ذكر أن طلبه في سوق الشيوخ أو أي مكتب آخر، اجعل isOtherOfficeQuestion = true و wantsRecordLookup = false.`,
+    `4. إذا سأل عن الرعاية الاجتماعية أو المعين المتفرغ أو المعاق أو راتب/شمول الرعاية، اجعل isSocialWelfareQuestion = true و wantsRecordLookup = false.`,
+    `5. إذا ذكر اسم شخص حقيقي فقط دون أن يوضح هل موضوعه طلب/معاملة رسمية أم رعاية ومعين، اجعل isBareNameOnly = true و wantsRecordLookup = false واستخرج الاسم في extractedName.`,
+    `6. إذا استعلم عن طلب أو معاملة رسمية أو رقم معاملة${
       pendingBareName ? ` (أو أكد أن استفساره عن طلب رسمي للاسم ${pendingBareName})` : ''
-    }، اجعل wantsRecordLookup = true واستخرج الاسم في extractedName أو الرقم في extractedCitizenId.`,
-    `6. إذا سأل سؤالاً عاماً أجبه مباشرة باختصار ووضوح، ولا تستلم شكاوى أو معاملات جديدة عبر الواتساب.`,
+    }${
+      pendingDisambiguationName ? ` (أو زوّد تفاصيل للتأكد من الاسم المتشابه ${pendingDisambiguationName})` : ''
+    }، اجعل wantsRecordLookup = true واستخرج extractedName و extractedRequestType و extractedMinistry و extractedCitizenId و extractedPhone.`,
+    `7. لأي سؤال عام أو إداري أو خدمي (مثل النقل/البديل أو الدوائر أو المستمسكات)، أجبه بذكاء ووضوح بدون استلام شكاوى أو فتح ملفات جديدة عبر الواتساب.`,
   ].join('\n');
 
   try {
@@ -1888,6 +2353,7 @@ export async function generateVoiceReceptionistReply(params: {
       timeoutMs: GEMINI_AUDIO_TIMEOUT_MS,
       awaitingNameNow,
       pendingBareName,
+      pendingDisambiguationName,
     });
 
     if (analysis.isUnclearAudio || (!analysis.transcript && !analysis.reply)) {
@@ -1909,8 +2375,7 @@ export async function generateVoiceReceptionistReply(params: {
 
     const transcriptOtherOffice = detectOtherOfficeInquiry(analysis.transcript);
     if (analysis.isOtherOfficeQuestion || transcriptOtherOffice.isOtherOffice) {
-      setAwaitingTransactionName(params.chatId, false);
-      setPendingBareName(params.chatId, null);
+      clearLookupFlowState(params.chatId);
       const officeLabel = analysis.otherOfficeName || transcriptOtherOffice.officeLabel;
       const redirectReply = buildOtherOfficeRedirectReply(officeLabel, config);
       if (params.useMemory !== false) {
@@ -1931,9 +2396,8 @@ export async function generateVoiceReceptionistReply(params: {
       isSocialWelfareInquiry(analysis.transcript) ||
       (Boolean(pendingBareName) && isWelfareClarificationChoice(analysis.transcript));
     if (isWelfare) {
-      setAwaitingTransactionName(params.chatId, false);
-      setPendingBareName(params.chatId, null);
-      const welfareReply = buildSocialWelfareReply(config);
+      clearLookupFlowState(params.chatId);
+      const welfareReply = buildSocialWelfareReply(config, params.chatId);
       if (params.useMemory !== false) {
         saveToMemory(params.chatId, `[بصمة صوتية]: ${transcriptText}`, welfareReply);
       }
@@ -1947,10 +2411,14 @@ export async function generateVoiceReceptionistReply(params: {
       };
     }
 
-    if (!analysis.wantsRecordLookup && !analysis.isBareNameOnly && analysis.transcript && isGreetingOnlyMessage(analysis.transcript)) {
-      setAwaitingTransactionName(params.chatId, false);
-      setPendingBareName(params.chatId, null);
-      const welcome = buildWelcomeReply(config, analysis.transcript);
+    if (
+      !analysis.wantsRecordLookup &&
+      !analysis.isBareNameOnly &&
+      analysis.transcript &&
+      isGreetingOnlyMessage(analysis.transcript)
+    ) {
+      clearLookupFlowState(params.chatId);
+      const welcome = buildWelcomeReply(config, analysis.transcript, params.chatId);
       if (params.useMemory !== false) {
         saveToMemory(params.chatId, `[بصمة صوتية]: ${transcriptText}`, welcome);
       }
@@ -1964,13 +2432,36 @@ export async function generateVoiceReceptionistReply(params: {
       };
     }
 
-    const explicitInTranscript = Boolean(
+    if (
+      !analysis.wantsRecordLookup &&
+      !analysis.isBareNameOnly &&
       analysis.transcript &&
-        (hasExplicitTransactionRequest(analysis.transcript) ||
-          containsOfficialTransactionTopic(analysis.transcript))
+      isGratitudeOrComplimentOnly(analysis.transcript)
+    ) {
+      clearLookupFlowState(params.chatId);
+      const warmReply = buildGratitudeReply(analysis.transcript, params.chatId);
+      if (params.useMemory !== false) {
+        saveToMemory(params.chatId, `[بصمة صوتية]: ${transcriptText}`, warmReply);
+      }
+      return {
+        reply: warmReply,
+        recordsFound: 0,
+        lookup: buildEmptyLookup(),
+        formattedReport: '',
+        responseMode: 'gemini_fast',
+        transcript: analysis.transcript,
+      };
+    }
+
+    const transcriptProcedural = Boolean(
+      analysis.transcript && isProceduralOrGeneralNonNameMessage(analysis.transcript)
+    );
+    const explicitInTranscript = Boolean(
+      analysis.transcript && !transcriptProcedural && hasExplicitTransactionRequest(analysis.transcript)
     );
     const confirmedPendingOfficial = Boolean(
       pendingBareName &&
+        !transcriptProcedural &&
         (isOfficialRequestConfirmation(analysis.transcript) || analysis.wantsRecordLookup)
     );
     const transcriptOutgoing = analysis.transcript
@@ -1983,11 +2474,15 @@ export async function generateVoiceReceptionistReply(params: {
     // Bare spoken name without clarification -> ask "طلب/معاملة رسمية لو رعاية ومعين؟"
     if (
       !awaitingNameNow &&
+      !pendingDisambiguationName &&
       !confirmedPendingOfficial &&
       !explicitInTranscript &&
       !transcriptOutgoing &&
+      !transcriptProcedural &&
       (analysis.isBareNameOnly ||
-        (!analysis.wantsRecordLookup && Boolean(fallbackCueName) && splitCanonicalNameTokens(fallbackCueName).length >= 2))
+        (!analysis.wantsRecordLookup &&
+          Boolean(fallbackCueName) &&
+          splitCanonicalNameTokens(fallbackCueName).length >= 3))
     ) {
       const bareName = analysis.extractedName || fallbackCueName;
       if (bareName) {
@@ -2013,7 +2508,9 @@ export async function generateVoiceReceptionistReply(params: {
       explicitInTranscript ||
       confirmedPendingOfficial ||
       Boolean(transcriptOutgoing) ||
-      (awaitingNameNow && Boolean(analysis.extractedName || fallbackCueName))
+      ((awaitingNameNow || Boolean(pendingDisambiguationName)) &&
+        !transcriptProcedural &&
+        Boolean(analysis.extractedName || fallbackCueName || analysis.extractedPhone))
     ) {
       setPendingBareName(params.chatId, null);
       const citizenIds = Array.from(
@@ -2041,10 +2538,17 @@ export async function generateVoiceReceptionistReply(params: {
 
       const resolved = await executeVerifiedTransactionLookup({
         chatId: params.chatId,
-        nameQuery: analysis.extractedName || fallbackCueName || pendingBareName || undefined,
+        nameQuery:
+          analysis.extractedName ||
+          fallbackCueName ||
+          pendingDisambiguationName ||
+          pendingBareName ||
+          undefined,
         citizenIds,
         outgoingNumberQuery: outgoingNum || undefined,
         extraPhones,
+        requestTypeHint: analysis.extractedRequestType || undefined,
+        ministryHint: analysis.extractedMinistry || undefined,
         config,
       });
 
